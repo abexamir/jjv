@@ -88,6 +88,18 @@ never committed.
 - `~/.config/jjv/` — settings, saved nodes, session, device identity, API endpoints.
 - `~/.local/state/jjv/` — runtime pids, logs, generated configs.
 
+## Platform support
+
+The CLI is OS/arch-neutral Python; what varies is the native core it drives.
+
+- **macOS** — supported. Drives the core from the installed `.appex`.
+- **Windows** — in progress. Uses the native core from the installed Windows client
+  (set `JJV_CORE_LIB` to the core DLL).
+- **Linux** — no native core exists (JumpJump ships no Linux client). The Android APK's
+  `libgojni.so` loads and links on desktop Linux via shims, but its Android/bionic Go
+  runtime cannot initialize on glibc (TLS/cgo ABI mismatch), so it is not usable natively.
+  Run the Windows build under WSL2, or the macOS build on a Mac.
+
 ## Limitations
 
 - The account session can expire; re-run `jjv login`.
