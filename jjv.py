@@ -413,7 +413,39 @@ def refresh_auth():
             "run `jjv login`")
     data = b["data"]
     save_session(data["userConfig"])
-    return data["userConfig"]["authorization"], data["userGeo"], data.get("appConfig", {})
+    groups = (data.get("groups", {}).get("normal") or {}).get("list", [])
+    return data["userConfig"]["authorization"], data["userGeo"], data.get("appConfig", {}), groups
+
+
+def list_groups():
+    """The account's live groups (from /data), which match the current appServiceId.
+    Falls back to the app's cached list when there is no usable session."""
+    if SESSION.exists():
+        try:
+            live = refresh_auth()[3]
+            if live:
+                return live
+        except SystemExit:
+            pass
+    return servers()
+
+
+def extract_portable_outbound(core_node):
+    """Pull the plain proxy outbound from a getNodesV2 xray node so it runs on the portable
+    data plane (xray-jjv) with no masked core. None if the node isn't a plain xray proxy."""
+    if core_node.get("coreType") != "xray":
+        return None
+    cc = core_node.get("coreConfig")
+    cc = cc if isinstance(cc, dict) else json.loads(cc)
+    env = core_node.get("coreRuntimeEnvVars", {})
+    ptags = set(filter(None, env.get("XVPN_OUTBOUNDS_PROXY_TAGS", "").split(",")))
+    cand = None
+    for o in cc.get("outbounds", []):
+        if o.get("protocol") in PROXY_PROTOCOLS:
+            if o.get("tag") in ptags:
+                return o
+            cand = cand or o
+    return cand
 
 
 def cmd_login(a):
@@ -563,10 +595,10 @@ def save_api_node(key, nodes):
 
 def cmd_connect(a):
     """Fetch a server from the API (no app) and bring it up as the SOCKS proxy."""
-    g = {x["code"]: x for x in servers()}.get(a.code)
+    auth, geo, appcfg, groups = refresh_auth()
+    g = {x["code"]: x for x in groups}.get(a.code) or {x["code"]: x for x in servers()}.get(a.code)
     if not g:
         die(f"no server '{a.code}'; see `jjv servers`")
-    auth, geo, appcfg = refresh_auth()
     ru = {k: geo.get(k, "") for k in ("ip", "countryCode", "region", "location",
                                       "isp", "ispLabel", "accountKey", "deviceid", "appServiceId")}
     fetch = (appcfg.get("xvpnConfig", {}).get("proxyConnectorStartOptions", {})
@@ -582,22 +614,36 @@ def cmd_connect(a):
     b = api_call("xrouter", "/api/v1.0/getNodesV2", body)
     if not b.get("success"):
         api_fail(b, "fetch nodes")
-    nodes = [n for n in b["data"].get("nodes", []) if n.get("coreType") == "xray"]
-    if not nodes:
-        die("the server returned no xray node")
+    allnodes = b["data"].get("nodes", [])
     name = g.get("name") or a.code
     key = slug(f"{name}-{g.get('code', '')}")
-    save_api_node(key, nodes)
-    write_private(NODES / f"{key}.json",
-                  {"name": key, "title": name, "country": g.get("country", ""),
-                   "synced": int(time.time()), "native": True,
-                   "coreOutbound": {"tag": "proxy", "protocol": "socks",
-                                    "settings": {"servers": [{"address": "127.0.0.1",
-                                                              "port": CORE_PORT}]}}})
+    # Prefer a portable node (a plain xray proxy that runs on xray-jjv, no core). Fall back
+    # to the masked core only where the group serves nothing xray-native (e.g. sing-box).
+    out = next((o for n in allnodes for o in (extract_portable_outbound(n),) if o), None)
+    if out:
+        out = json.loads(json.dumps(out))
+        out["tag"] = "proxy"
+        out.pop("mux", None)
+        write_private(NODES / f"{key}.json",
+                      {"name": key, "title": name, "country": g.get("country", ""),
+                       "synced": int(time.time()), "outbound": out})
+        kind = "portable"
+    else:
+        xnodes = [n for n in allnodes if n.get("coreType") == "xray"]
+        if not xnodes:
+            die("the group served no xray node (sing-box only); that needs the masked core")
+        save_api_node(key, xnodes)
+        write_private(NODES / f"{key}.json",
+                      {"name": key, "title": name, "country": g.get("country", ""),
+                       "synced": int(time.time()), "native": True,
+                       "coreOutbound": {"tag": "proxy", "protocol": "socks",
+                                        "settings": {"servers": [{"address": "127.0.0.1",
+                                                                  "port": CORE_PORT}]}}})
+        kind = "masked-core"
     s = settings()
     s["node"] = key
     write_private(SETTINGS, s)
-    print(f"fetched: {name} ({g.get('country', '')}) - {len(nodes)} node(s)")
+    print(f"fetched: {name} ({g.get('country', '')}) [{kind}]")
     (cmd_restart if (running() or core_running()) else cmd_up)(a)
 
 
@@ -714,11 +760,12 @@ def cmd_use(a):
 
 def cmd_servers(a):
     q = (a.filter or "").lower()
-    for g in servers():
-        if q in f"{g['name']} {g['country']} {g['code']}".lower():
+    for g in list_groups():
+        country = g.get("country", "")
+        if q in f"{g.get('name','')} {country} {g.get('code','')}".lower():
             tier = "vip" if g.get("memberLevel") else "free"
             print("{:<16} {:<26} {:<20} {:<5} {}".format(
-                g["code"], g["name"], g["country"], tier, g["congestion"]))
+                g.get("code", ""), g.get("name", ""), country, tier, g.get("congestion", "")))
 
 
 # ---------- routing ----------
@@ -745,6 +792,9 @@ def build(node, s):
     # other nodes use their own outbound directly.
     out = json.loads(json.dumps(node.get("coreOutbound") if node.get("native") else node["outbound"]))
     out["tag"] = "proxy"
+    # The vendor's mux (h2mux / concurrency) is incompatible with upstream xray's mux and
+    # silently stalls the tunnel; the portable data plane connects fine without it.
+    out.pop("mux", None)
     rules, has_ip = [], False
     for r in s["rules"]:
         kind, m = rule_kind(r["target"])
@@ -773,9 +823,16 @@ def build(node, s):
 
 
 def xray(*args, **kw):
-    if not XRAY.exists():
-        die(f"xray is missing at {XRAY}")
-    return dict(args=[str(XRAY), *args], env=dict(os.environ, XRAY_LOCATION_ASSET=ASSETS), **kw)
+    # Stock xray for standard nodes. xray-jjv is a full xray superset, so where no
+    # separate stock binary is installed (e.g. a core-less Linux/Windows box) it stands in.
+    binpath = XRAY if XRAY.exists() else XRAY_CORE
+    if not binpath.exists():
+        die(f"xray is missing at {XRAY} (and no xray-jjv at {XRAY_CORE}); "
+            "drop a binary in bin/ or set JJV_XRAY_CORE_BIN")
+    assets = ASSETS if os.path.isdir(ASSETS) else str(CORE_ASSETS)
+    env = dict(os.environ)
+    env.setdefault("XRAY_LOCATION_ASSET", assets)
+    return dict(args=[str(binpath), *args], env=env, **kw)
 
 
 def check_conf(conf):
@@ -1211,6 +1268,161 @@ def to_singbox(node, s):
         "route": {"rules": rules, "final": s["default"], "default_domain_resolver": "local"}}
 
 
+def _valid_device_id(text):
+    return bool(re.fullmatch(r"[0-9a-fA-F]{16,64}", text or ""))
+
+
+def _device_block_for(device_id):
+    """A device identity block for an imported id on a machine without the app.
+    Clones an existing device.json (keeping its enriched fields) and swaps the id,
+    or falls back to a minimal block built from this machine + env tags."""
+    if DEVICE.exists():
+        dev = json.loads(DEVICE.read_text())
+        dev["deviceId"] = device_id
+        return dev
+    tz, tzid = _timezone()
+    lang, region = _region_lang()
+    return {
+        "productId": 10001, "platform": PLATFORM_TAG, "channel": CHANNEL_TAG,
+        "appVer": int(os.environ.get("JJV_APP_VER", 0)), "lang": lang, "deviceId": device_id,
+        "deviceModel": _device_model(), "deviceOs": _device_os(),
+        "deviceInfoV2": {"countryCode": region, "languageCode": lang,
+                         "timezone": tz, "timezoneCountry": tzid},
+        "fingerprintRawDatas": {"keychain": os.urandom(16).hex(), "googleID": "",
+                                "gsfID": "", "mediaID": "", "androidID": ""},
+        "routerUserGeo": {}, "useOtherVpn": False,
+    }
+
+
+def _install_device(dev):
+    """Persist a device identity block and keep apiconfig's deviceId in step."""
+    if not dev.get("deviceId"):
+        die("device block has no deviceId")
+    write_private(DEVICE, dev)
+    if APICONF.exists():
+        ag = json.loads(APICONF.read_text())
+        ag["deviceId"] = dev["deviceId"]
+        write_private(APICONF, ag)
+
+
+def cmd_device(a):
+    """Show, export or import the portable device identity (the server keys your
+    account to `deviceId`, so moving it lets another machine act as this device)."""
+    if a.op == "show":
+        if not DEVICE.exists():
+            die("no device identity; run `jjv bootstrap` (with the app) or `jjv device import`")
+        dev = json.loads(DEVICE.read_text())
+        print(f"deviceId:   {dev['deviceId']}")
+        print(f"platform:   {dev.get('platform')}  channel: {dev.get('channel')}  appVer: {dev.get('appVer')}")
+        print(f"model/os:   {dev.get('deviceModel')} / {dev.get('deviceOs')}")
+        return
+    if a.op == "export":
+        if not DEVICE.exists():
+            die("no device identity to export; run `jjv bootstrap` first")
+        text = DEVICE.read_text()
+        if a.target:
+            path = Path(a.target)
+            if path.exists():
+                die(f"{path} already exists")
+            write_private(path, json.loads(text))
+            print(f"wrote {path} (device identity; keep it private)")
+        else:
+            print(text if text.endswith("\n") else text + "\n", end="")
+        return
+    # import
+    if not a.target:
+        die("usage: jjv device import <file.json | DEVICE_ID>")
+    src = a.target
+    if _valid_device_id(src):
+        dev = _device_block_for(src.lower())
+    else:
+        path = Path(src)
+        if not path.exists():
+            die(f"not a device file or a device id: {src}")
+        try:
+            dev = json.loads(path.read_text())
+        except json.JSONDecodeError:
+            die(f"{path} is not valid JSON")
+        if "deviceId" not in dev and _valid_device_id(dev.get("id", "")):
+            dev = _device_block_for(dev["id"])
+    _install_device(dev)
+    print(f"imported device {dev['deviceId']}")
+
+
+def cmd_bundle(a):
+    """Move a whole working setup to another machine. `export` packs the device
+    identity, session and all saved nodes into one file; `import` installs them so
+    the tunnel runs on any machine via the native data plane (xray-jjv), no core needed."""
+    if a.op == "export":
+        if not DEVICE.exists():
+            die("nothing to export; run `jjv bootstrap` and `jjv login` first")
+        nodes = [json.loads(f.read_text()) for f in sorted(NODES.glob("*.json"))]
+        tunnel_only = getattr(a, "tunnel_only", False)
+        bundle = {
+            "jjvBundle": 1,
+            "created": int(time.time()),
+            "device": json.loads(DEVICE.read_text()),
+            "session": None if tunnel_only else (json.loads(SESSION.read_text()) if SESSION.exists() else None),
+            "apiconfig": None if tunnel_only else (json.loads(APICONF.read_text()) if APICONF.exists() else None),
+            "nodes": nodes,
+            "settings": {k: settings().get(k) for k in ("node", "listen", "port")},
+        }
+        runnable = sum(1 for n in nodes if n.get("outbound"))
+        if not a.target:
+            print(json.dumps(bundle, indent=2, ensure_ascii=False))
+            return
+        path = Path(a.target)
+        if path.exists():
+            die(f"{path} already exists")
+        write_private(path, bundle)
+        print(f"wrote {path}: device + {len(nodes)} node(s) ({runnable} runnable without a core)"
+              + (", session" if bundle["session"] else "") + ".")
+        print("Keep it private: it carries node credentials"
+              + ("" if tunnel_only else " and your account session token") + ". "
+              + "Install elsewhere with `jjv bundle import`.")
+        return
+    # import
+    if not a.target:
+        die("usage: jjv bundle import <file.json>")
+    path = Path(a.target)
+    if not path.exists():
+        die(f"no such file: {path}")
+    try:
+        b = json.loads(path.read_text())
+    except json.JSONDecodeError:
+        die(f"{path} is not valid JSON")
+    if not b.get("jjvBundle"):
+        die("not a jjv bundle (missing jjvBundle marker)")
+    if b.get("device"):
+        _install_device(b["device"])
+    if b.get("apiconfig"):
+        write_private(APICONF, b["apiconfig"])
+    if b.get("session"):
+        write_private(SESSION, b["session"])
+    nodes = b.get("nodes") or []
+    for n in nodes:
+        write_private(NODES / f"{slug(n['name'])}.json", n)
+    s = settings()
+    want = (b.get("settings") or {}).get("node")
+    runnable = [n for n in nodes if n.get("outbound")]
+    runnable_names = {n["name"] for n in runnable}
+    has_core = COREGW.exists() or DAEMON
+    if want and (NODES / f"{slug(want)}.json").exists() and (want in runnable_names or has_core):
+        s["node"] = want
+    elif runnable:
+        s["node"] = runnable[0]["name"]   # prefer a node that runs without a core
+    elif want and (NODES / f"{slug(want)}.json").exists():
+        s["node"] = want
+    for k in ("listen", "port"):
+        if (b.get("settings") or {}).get(k) is not None:
+            s[k] = b["settings"][k]
+    write_private(SETTINGS, s)
+    print(f"imported: device {b['device']['deviceId'] if b.get('device') else '(none)'}, "
+          f"{len(nodes)} node(s) ({len(runnable)} runnable without a core).")
+    print(f"selected '{s.get('node')}'. Start the tunnel with `jjv up`." if s.get("node")
+          else "No node selected; pick one with `jjv use <name>`, then `jjv up`.")
+
+
 def cmd_export(a):
     node, s = load_node(a.name), settings()
     if a.format in ("link", "sing-box") and not node.get("outbound"):
@@ -1273,6 +1485,15 @@ def main():
     c.add_argument("name", nargs="?")
     c.add_argument("-f", "--format", choices=("link", "sing-box", "xray"), default="link")
     c.add_argument("-o", "--output")
+    c = add("device", cmd_device, "show / export / import the portable device identity")
+    c.add_argument("op", choices=("show", "export", "import"))
+    c.add_argument("target", nargs="?", metavar="FILE|DEVICE_ID",
+                   help="for import: a device json file or a bare device id; for export: output file")
+    c = add("bundle", cmd_bundle, "move device + session + nodes to another machine in one file")
+    c.add_argument("op", choices=("export", "import"))
+    c.add_argument("target", nargs="?", metavar="FILE", help="bundle file (stdout if omitted on export)")
+    c.add_argument("--tunnel-only", action="store_true",
+                   help="export: omit the account session token and API config (data plane only)")
     a = p.parse_args()
     a.fn(a)
 
