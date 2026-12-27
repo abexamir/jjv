@@ -6,9 +6,12 @@
 # Local geo data (symlinked from the installed app)
 /assets/
 
-# Never commit: captured account data lives under ~/.config/jjv, but guard anyway
+# Never commit: account/device data lives under ~/.config/jjv, but guard anyway
 *.connopts.json
 *.env
 config.json
+device.json
+session.json
+apiconfig.json
 nodes/
 native/

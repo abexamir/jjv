@@ -166,9 +166,14 @@ Observed error codes: `50001` (payload at top level instead of bodyContent),
   `start_core` + xray front), `bootstrap` (refresh API endpoints + device id from the
   app plist).
 - Config in `~/.config/jjv`: `apiconfig.json` (UpdateConfig arg: apiGroupConfig +
-  deviceId), `device.json` (device identity block, incl. fingerprint — reused from the
-  app so the account/device is recognized; a plain bootstrap cannot rebuild the
-  fingerprint, only the endpoints + deviceId), `session.json` (authorization/token/plan).
+  deviceId), `device.json` (device identity block), `session.json`
+  (authorization/token/plan).
+- `bootstrap` generates `device.json` wholly from the local machine + app: `deviceId`
+  from `flutter.deviceId`, `appVer` = `CFBundleShortVersionString` with the dots removed
+  (3.5.2 → 352; also `flutter.appVersionNew`), model/os/locale/tz from the system, and a
+  locally-generated 32-hex `fingerprintRawDatas.keychain` (kept stable). The server keys
+  the device on `deviceId`, not the fingerprint — login succeeds with a freshly generated
+  fingerprint — so nothing from another machine is needed to fork.
 
 Gotcha that cost time: `connect` must set `skipMeasure: true` in the connopts. The
 connector builds channels from the config/env fine, but with measurement on it probes

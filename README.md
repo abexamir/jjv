@@ -65,6 +65,21 @@ the API path is unavailable.
 Rule targets: a domain (`example.com`), an IP range (`10.0.0.0/8`), or an
 Xray matcher (`geosite:netflix`, `geoip:ir`, `full:`, `keyword:`, `regexp:`).
 
+## Device identity (forking for your own account)
+
+Nothing in this repo is tied to a particular machine or account. `jjv bootstrap`
+builds your own device identity locally, from your own installed app:
+
+- `deviceId` and the API endpoints come from your app's own stored state (open the app
+  once so it has them; you don't need to log in there).
+- `appVer`, `deviceModel`, `deviceOs`, locale/timezone are read from your system.
+- the device fingerprint is generated locally and kept stable in `~/.config/jjv`.
+
+The server identifies your device by its `deviceId` (your app's, already registered), so
+the generated fingerprint is accepted. Then `jjv login` with your own credentials. Your
+session, device identity, and endpoints stay in `~/.config/jjv` (mode `0600`) and are
+never committed.
+
 ## Files
 
 - `jjv.py` — the CLI.

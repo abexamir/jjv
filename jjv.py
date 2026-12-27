@@ -35,7 +35,9 @@ SETTINGS = CONF / "config.json"
 STATE = HOME / ".local/state/jjv"
 RUNCONF, PIDFILE, LOG = STATE / "run.json", STATE / "xray.pid", STATE / "xray.log"
 XRAY = HOME / ".local/share/jjv/bin/xray"
-ASSETS = "/Applications/jumpjumpvpn.app/Contents/Resources/assets"
+APP_BUNDLE = "/Applications/jumpjumpvpn.app"
+APP_INFO = APP_BUNDLE + "/Contents/Info.plist"
+ASSETS = APP_BUNDLE + "/Contents/Resources/assets"
 # Native mode: host the app's own masked core (xray fork with finalmask) via jjv-core.
 NATIVE = CONF / "native"
 APICONF = CONF / "apiconfig.json"   # ApiServiceUpdateConfig argument (API endpoints + deviceId)
@@ -167,17 +169,22 @@ def api_call(api_group, subpath, payload, timeout=30000):
             env[f] = d[f]
     req = STATE / "api.req.json"
     write_private(req, env)
+    last = ""
     try:
-        r = subprocess.run([str(COREGW), "api", str(APICONF), str(req)],
-                           capture_output=True, text=True, timeout=60)
+        for attempt in range(3):  # the API hosts rotate; a single call can hit a dead one
+            r = subprocess.run([str(COREGW), "api", str(APICONF), str(req)],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and r.stdout.strip():
+                try:
+                    return json.loads(json.loads(r.stdout)["response"]["bodyContent"])
+                except Exception:
+                    last = "unparseable response"
+            else:
+                last = (r.stderr or "no output").strip()[-300:]
+            time.sleep(1)
     finally:
         req.unlink(missing_ok=True)
-    if r.returncode != 0 or not r.stdout.strip():
-        die(f"API call failed ({subpath}):\n{r.stderr[-400:]}")
-    try:
-        return json.loads(json.loads(r.stdout)["response"]["bodyContent"])
-    except Exception:
-        die(f"API call to {subpath} returned no usable response:\n{r.stderr[-300:]}")
+    die(f"API call to {subpath} failed after retries: {last}")
 
 
 def api_fail(body, what):
@@ -234,24 +241,60 @@ def cmd_whoami(_):
         s.get("serviceExpireTime", "?")))
 
 
+def _sh(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+    except Exception:
+        return ""
+
+
+def build_device(prev=None):
+    """Assemble a device identity from this machine + the installed app. The server
+    identifies the device by `deviceId` (the app's own, which is already registered),
+    not by the fingerprint, so the fingerprint is generated once and kept stable."""
+    p = read_plist(APP_PLIST)
+    device_id = p.get("flutter.deviceId")
+    if not device_id:
+        die("the app has no device id yet; open the app once (no need to log in), then retry")
+    ver = _sh("/usr/bin/defaults", "read", APP_INFO, "CFBundleShortVersionString")
+    app_ver = p.get("flutter.appVersionNew") or int(re.sub(r"\D", "", ver) or 0)
+    off = -(time.altzone if time.localtime().tm_isdst else time.timezone) // 3600
+    tzid = (os.readlink("/etc/localtime").split("zoneinfo/")[-1]
+            if os.path.islink("/etc/localtime") else "UTC")
+    region = (_sh("/usr/bin/defaults", "read", "-g", "AppleLocale").split("_")[-1] or "US")[:2]
+    lang = (_sh("/usr/bin/defaults", "read", "-g", "AppleLanguages") or "en")
+    lang = re.sub(r"[^a-z]", "", lang.lower().split("-")[0].split('"')[-1])[:2] or "en"
+    keychain = (prev or {}).get("fingerprintRawDatas", {}).get("keychain") or os.urandom(16).hex()
+    return {
+        "productId": 10001, "platform": "desktop-macos", "channel": "apple",
+        "appVer": int(app_ver), "lang": lang, "deviceId": device_id,
+        "deviceModel": _sh("sysctl", "-n", "hw.model") or "Mac",
+        "deviceOs": "Version {} (Build {})".format(_sh("sw_vers", "-productVersion"),
+                                                    _sh("sw_vers", "-buildVersion")),
+        "deviceInfoV2": {"countryCode": region.upper(), "languageCode": lang,
+                         "timezone": "UTC{:+d}".format(off), "timezoneCountry": tzid},
+        "fingerprintRawDatas": {"keychain": keychain, "googleID": "", "gsfID": "",
+                                "mediaID": "", "androidID": ""},
+        "routerUserGeo": {}, "useOtherVpn": False,
+    }
+
+
 def cmd_bootstrap(_):
-    """Capture the API endpoints + device id from the installed app into jjv's config.
-    Keeps an existing device.json (it holds the device fingerprint)."""
+    """Generate jjv's device identity from this machine + the installed app, and capture
+    the API endpoints. Self-contained: no data from any other machine is needed. Safe to
+    re-run; it keeps a device.json's existing fingerprint."""
     p = read_plist(APP_PLIST)
     raw = p.get("flutter.apiGroupConfig")
-    dev_id = p.get("flutter.deviceId")
-    if not raw or not dev_id:
+    if not raw:
         die("the app's API config is not available; open the app once, then retry")
+    prev = json.loads(DEVICE.read_text()) if DEVICE.exists() else None
+    dev = build_device(prev)
+    write_private(DEVICE, dev)
     ag = json.loads(raw)
-    ag["deviceId"] = dev_id
+    ag["deviceId"] = dev["deviceId"]
     write_private(APICONF, ag)
-    if not DEVICE.exists():
-        die("API config saved, but device.json (device fingerprint) is missing and cannot "
-            "be rebuilt from the plist; it must be captured from the app once")
-    d = device()
-    if d.get("deviceId") != dev_id:
-        print("warning: device.json deviceId does not match this machine's app", file=sys.stderr)
-    print("bootstrapped: API endpoints + device id saved")
+    print(f"bootstrapped: device {dev['deviceModel']}, app v{dev['appVer']}, "
+          f"API endpoints saved. Now run `jjv login`.")
 
 
 def save_api_node(key, nodes):
