@@ -15,3 +15,5 @@ session.json
 apiconfig.json
 nodes/
 native/
+__pycache__/
+*.pyc
