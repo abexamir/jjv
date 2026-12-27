@@ -101,16 +101,20 @@ def open_app():
         die("could not open the JumpJump VPN app")
 
 
-def poll(check, timeout=600):
+def poll(check, timeout=600, note=None):
     end = time.time() + timeout
     try:
         while time.time() < end:
             if check():
+                if note:
+                    print()
                 return
+            if note:
+                print(".", end="", flush=True)
             time.sleep(1)
     except KeyboardInterrupt:
         die("cancelled")
-    die("timed out")
+    die("timed out; nothing happened in the app")
 
 
 def logged_in():
@@ -135,10 +139,12 @@ def last_connection():
 
 def cmd_sync(a):
     if a.wait:
-        before = last_connection()
+        before_id = last_connection()[0]
         open_app()
-        print("pick a server and connect in the app; waiting...")
-        poll(lambda: last_connection()[0] != before[0] and last_connection()[1] != before[1])
+        print("pick a server and connect in the app; waiting", end="", flush=True)
+        # A new connection gets a fresh connect-id (it carries a timestamp); the result
+        # blob can be byte-identical when reconnecting to the same server, so don't wait on it.
+        poll(lambda: last_connection()[0] not in (before_id, None), note=True)
     raw = last_connection()[1]
     if not raw:
         die("the app has no saved connection; connect once in the app, then retry")

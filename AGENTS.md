@@ -92,10 +92,54 @@ and object args (`objc_storeStrong`).
 - When testing, treat the saved node as sensitive. Don't upload configs to pastebins or
   external services.
 
-## Open task: native login
+## Open task: drop the app entirely (login + server list in-CLI)
 
-`jjv login` currently just drives the official app. Doing login in-CLI means POSTing to
-JumpJump's API (`/api/v1.0/login`, captcha at `/api/v1.0/captcha/page`), whose requests
-are encrypted/signed (see `utils/crypto.dart`, `buildSignature`) and may need a
-human-solved captcha. Not yet implemented. If attempted: prompt for the password, never
-store it, and never defeat the captcha — hand it to the user.
+Goal: `jjv` picks servers and logs in without ever launching the official app. (The app
+*binary* is still needed — only its core speaks finalmask — but the app UI is not.)
+
+Do **not** reimplement the API crypto in Python. The request body is brotli-compressed
+then AES-encrypted, the AES key rides in the `X-Nl-Crypto-Key` header, requests are
+signed, and the server rejects stale `appVer` (`errorCode 43004`). Reimplementing all of
+that is a perpetual cat-and-mouse.
+
+Instead drive the core's own API client, which does the crypto/signing/version/endpoint
+rotation internally. Entrypoints (all on the dlopen'd core):
+
+- `XvpnmobilesdkInitApiService(id support)` — pass-through; give it the `Sup` object.
+- `BOOL XvpnmobilesdkApiServiceUpdateConfig(NSString* json, NSError**)` — seed with the
+  app plist's `flutter.apiGroupConfig` (keys: `apiGroupUrls`→{xapi,xlog,xrouter},
+  `fallbackApiGroupUrls`, timeouts) plus `deviceId`.
+- `NSString* XvpnmobilesdkApiServiceCallApi(NSString* reqJson, NSError**)` — the generic
+  call. Request fields (from the core's struct tags + a decrypted capture):
+  `apiGroup` (e.g. "xapi"), `apiPath`, `method`, `params`/`body`, `headers`, `deviceId`,
+  `userkey`, `platform`, `version`, `timeout`.
+- Helpers if needed: `InitApiConfigLoader`/`ApiConfigLoaderStart` (resolve live
+  endpoints), `InitNtpService`/`NtpServiceStart` (signing needs correct time),
+  `GetIpInfo`, `DnsCryptoLookupIp`.
+
+Endpoints (from the core's API-call logger): `/api/v1.0/{login,data,status,config,getNodesV2}`.
+
+Reusable session already on disk (no login needed to start): the app plist holds
+`flutter.userKey`, `flutter.authorization`, `flutter.deviceId`. So step 1 (server
+selection) can work with the stored session; step 2 (fresh CLI login) is another
+`CallApi` to `/login`.
+
+Decrypted request plaintext schema (recovered via MITM, values redacted):
+
+- `/login`  → `{username, password, productId:10001, platform:"desktop-macos",
+  channel:"apple", appVer, lang, deviceId, deviceModel, deviceOs, deviceInfoV2:{countryCode,
+  languageCode,timezone,timezoneCountry}, fingerprintRawDatas:{...}, routerUserGeo:{...},
+  useOtherVpn}`
+- `/data`   → same, minus username/password, plus `authorization`. Returns user state +
+  available groups.
+- `/getNodesV2` → selects a group and returns its nodes **with credentials** (the
+  coreConfig that becomes `ProxyConnectorStart` options). Exact body not yet captured.
+
+Build path: extend `jjv-core.m` with an `api` job mode (InitApiService → UpdateConfig →
+CallApi → print response), iterate the UpdateConfig/CallApi schema live until
+`/data` returns groups, then `/getNodesV2`, then turn the result into connector options
+and feed the existing native connect. Handle captcha by handing it to the user; never
+store the password.
+
+Reference RE artifacts from a prior session (crypto scheme, decrypted captures, the
+`X-Nl-*` headers) were under `…/opencode/jjv-re` — transient, may be gone.
