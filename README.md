@@ -1,34 +1,34 @@
 # jjv
 
-A command-line client for JumpJump VPN on macOS. Log in, pick a server, and serve it as
-a local SOCKS5 proxy with your own split-routing rules — no app window, no system-wide
-VPN. **The official app is never launched.**
+A command-line client for JumpJump VPN. Log in, pick a server, and serve it as a local
+SOCKS5 proxy with your own split-routing rules — no app window, no system-wide VPN.
+**The official app is never launched.**
 
 The official app only does a full-device tunnel. `jjv` gives a per-app SOCKS proxy and
 split routing, and can export standard nodes for other clients.
 
 ## How it works
 
-JumpJump's API is encrypted and signed, and the premium nodes use a small proprietary tweak
-to the vmess handshake — so `jjv` hosts the app's embedded Go core (an Xray fork, out of the
-installed `.appex`) and drives it for both:
+`jjv` has two layers, a **control plane** (fetch servers) and a **data plane** (carry traffic):
 
 ```
-jjv login / connect ─drives→ embedded core ─signed API→ JumpJump servers
-your apps → jjv SOCKS :1080 (split routing, stock xray) → masked core → JumpJump server
+control: jjv login / connect ─signed API→ JumpJump servers      (via platform core, for now)
+data:    your apps → jjv SOCKS :1080 (split routing, stock xray) → xray-jjv → JumpJump server
 ```
 
-**Open-source data plane.** The premium nodes are ordinary xray (vmess/vless + ws + mux); they
-differ from stock xray-core only in the vmess request header. `xray/` builds **xray-jjv** —
-upstream xray-core v26.9.9 plus exactly that delta — which carries the tunnel on a native
-binary with no proprietary core (no Wine, no Android lib). `jjv` uses it in place of the
-embedded core when present; this is what makes native Linux work. See `xray/README.md`.
+**Data plane — native, open source.** The premium nodes are ordinary xray (vmess/vless + ws +
+mux); they differ from stock xray-core only in the vmess request header. `xray/` builds
+**xray-jjv** (upstream xray-core v26.9.9 + that one delta), which carries the tunnel on a plain
+native binary — **no proprietary core, no Wine, no Android lib**. This is what makes native
+Linux work; it is also the default everywhere. Prebuilt multi-arch binaries ship on the
+[`latest` release](../../releases/tag/latest) (linux/amd64·arm64, darwin/amd64·arm64,
+windows/amd64); or build with `xray/build.sh`. See `xray/README.md` and `xray/PROTOCOL.md`.
 
-- `jjv-core` drives the core's signed API client (login, server list) and its masked
-  tunnel (the SOCKS connector) — all without the app running.
-- stock Xray runs in front to apply your routing rules.
-
-The app *binary* must be installed (it's where the core lives); it just never runs.
+**Control plane — signed API.** login / server-list use an encrypted, signed API. Today `jjv`
+drives the app's embedded Go core (out of the installed `.appex`, via `jjv-core`) to speak it.
+The envelope is largely reverse-engineered (AES-128, no RSA, stub signatures — see `api/NOTES.md`);
+once the last secret is recovered, the API becomes a few dozen lines and the platform core (and
+the installed app) is no longer needed at all.
 
 ## Install
 
