@@ -190,3 +190,49 @@ store the password.
 
 Reference RE artifacts from a prior session (crypto scheme, decrypted captures, the
 `X-Nl-*` headers) were under `…/opencode/jjv-re` — transient, may be gone.
+
+## Porting to other OSes
+
+`jjv.py` is OS/arch-neutral and env-overridable: `JJV_CORE_LIB` (core library path),
+`JJV_PREFS` (the app's prefs file), `JJV_APP`, `JJV_PLATFORM`/`JJV_CHANNEL`,
+`JJV_DEVICE_ID`. Paths use XDG on Linux and `%APPDATA%`/`%LOCALAPPDATA%` on Windows.
+`read_app_prefs()` reads a macOS plist or a Flutter `shared_preferences.json` (pick by
+suffix). What is per-OS is the native core host (`jjv-core`) and where the client keeps
+its core + prefs.
+
+### Windows (native core — the tractable target)
+
+JumpJump ships a real Windows client, so its core is native `windows/amd64` (no Android
+runtime issues). To finish the port, from an installed Windows client:
+
+1. Find the core DLL (the finalmask xray fork, a Go `c-shared` build) and the Flutter
+   `shared_preferences.json` (typically under `%APPDATA%\\<publisher>\\<app>\\` or the
+   install dir). Point `JJV_CORE_LIB` at the DLL and `JJV_PREFS` at the prefs.
+2. Inspect the DLL's exports (`dumpbin /exports`, or `nm`/`objdump` cross): expect either
+   gomobile-style `proxyxvpnmobilesdk__{InitApiService,ApiServiceUpdateConfig,
+   ApiServiceCallApi,InitGlobalLogger,InitProxyService,InitProxyConnector,
+   ProxyConnectorStart,GetCoreVersion,ProxyServiceIsRunning}` or clean `//export` C names.
+   Confirm the string ABI (gomobile `nstring {void* ptr; GoInt len}` vs Go `c-shared`
+   `GoString`/`*C.char`) and the support-callback interface for the tunnel.
+3. Build `jjv-core.exe` as the host (mirror `jjv-core.m`): two modes — `api <cfg> <req>`
+   (InitApiService → UpdateConfig → CallApi → print) and tunnel (`<job.json>`:
+   InitGlobalLogger → InitProxyService → InitProxyConnector → ProxyConnectorStart with
+   `skipMeasure:true`, implementing the support callbacks). A Python `ctypes` bridge inside
+   `jjv.py` is a viable alternative to a compiled host for the string-in/string-out API
+   calls (callbacks via `CFUNCTYPE`); avoids needing a C toolchain on Windows.
+4. `bootstrap` already generates `device.json` from the machine + prefs; `platform`
+   defaults to `desktop-windows`, `channel` `official`, `platformOs` `windows` — verify
+   against a real capture (the Windows client may use different tag strings).
+
+### Linux (not feasible natively)
+
+No Linux client exists; the only Linux-ELF core is the Android APK's `libgojni.so`. It
+loads and links on desktop Linux via a shim layer (stub `liblog.so`; empty
+`libandroid/libEGL/libGLESv2.so`; glibc symlinks for the bionic-named `libc/libm/libdl.so`;
+clear the `LIBC` symbol versions by neutralizing the `DT_VERSYM/VERNEED/VERNEEDNUM`
+dynamic tags; `LD_PRELOAD` a shim resolving the ~194 Android/GLES/EGL symbols + 10 bionic
+ones like `__errno`→`__errno_location`). C-ABI entry points exist, so no JVM is needed.
+But its Android/bionic Go runtime cannot initialize on glibc (arch_prctl FS/TLS mismatch):
+a bare `dlopen` crashes in the Go runtime constructor. A bionic environment (real Android
+x86_64 libs via `dlmopen`/libhybris, or waydroid/emulator) would be required. Use WSL2
+(Windows build) on Linux instead.
