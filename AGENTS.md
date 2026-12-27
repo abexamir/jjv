@@ -240,15 +240,31 @@ and `JJV_PREFS` to its Flutter `shared_preferences.json`, build/fetch `xray.exe`
 reads `flutter.apiGroupConfig` from prefs and takes the device id from the daemon's
 `get_device_id`; `platform`/`channel` default to `desktop-windows`/`official`.
 
-### Linux (not feasible natively)
+### Linux (native, via the open-source data plane)
 
-No Linux client exists; the only Linux-ELF core is the Android APK's `libgojni.so`. It
-loads and links on desktop Linux via a shim layer (stub `liblog.so`; empty
-`libandroid/libEGL/libGLESv2.so`; glibc symlinks for the bionic-named `libc/libm/libdl.so`;
-clear the `LIBC` symbol versions by neutralizing the `DT_VERSYM/VERNEED/VERNEEDNUM`
-dynamic tags; `LD_PRELOAD` a shim resolving the ~194 Android/GLES/EGL symbols + 10 bionic
-ones like `__errno`→`__errno_location`). C-ABI entry points exist, so no JVM is needed.
-But its Android/bionic Go runtime cannot initialize on glibc (arch_prctl FS/TLS mismatch):
-a bare `dlopen` crashes in the Go runtime constructor. A bionic environment (real Android
-x86_64 libs via `dlmopen`/libhybris, or waydroid/emulator) would be required. Use WSL2
-(Windows build) on Linux instead.
+No Linux *core* ships, but the tunnel doesn't need one: the premium nodes are ordinary xray
+(vmess/vless + ws + mux). Build `xray/build.sh` with `GOOS=linux GOARCH=amd64` to get
+`bin/xray-jjv` (upstream xray-core v26.9.9 + the vmess delta in `xray/PROTOCOL.md`), and jjv
+runs the tunnel on it natively (`xray_dataplane()` auto-selects it; `JJV_DATAPLANE=xray`
+forces it). Only the signed **API** still needs the platform core — fetch node configs on
+macOS/Windows (or the Windows core under Wine), then `xray-jjv` carries the traffic on Linux.
+A self-contained Linux client additionally needs the `xvpn-utils` API crypto reimplemented.
+
+Driving the Android `libgojni.so` directly is a dead end: it loads and links on glibc via a
+shim layer, but its Android/bionic Go runtime cannot initialize on glibc (arch_prctl FS/TLS
+mismatch) — a bare `dlopen` crashes in the Go runtime constructor. The open-source data plane
+sidesteps this entirely.
+
+### Data plane: the vmess delta (`xray/`)
+
+The real nodes carry no `finalmask`; they are stock xray except for the vmess request header.
+Three deltas vs upstream (full byte spec + how it was recovered in `xray/PROTOCOL.md`):
+1. authid (first 16 header bytes) = the raw vmess **UUID** in plaintext (stock: `AES(KDF(cmdKey), time‖…)`).
+2. AEAD base key + KDF authid-param + AAD = the raw **UUID** (stock: `cmdKey = md5(uuid‖magic)`).
+3. mux request command = `0x03` with no address — already stock behaviour when the target is
+   `v1.mux.cool` (just keep `mux` enabled).
+
+`vmess-jjv.patch` implements 1–2 (two lines in `proxy/vmess/{aead/encrypt.go,encoding/client.go}`).
+jjv runs `xray-jjv` on `nodes[0].coreConfig` (ruleTags stripped — the fork tolerates duplicate
+`ruleTag`, stock rejects them), serving the masked SOCKS on `CORE_PORT` as a drop-in for the
+proprietary core.

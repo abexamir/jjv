@@ -9,15 +9,20 @@ split routing, and can export standard nodes for other clients.
 
 ## How it works
 
-JumpJump's servers use a proprietary stream obfuscation (`finalmask`), and the API is
-encrypted and signed — only the app's own core speaks either. Rather than reimplement
-that, `jjv` hosts the app's embedded Go core (an Xray fork, out of the installed
-`.appex`) and drives it:
+JumpJump's API is encrypted and signed, and the premium nodes use a small proprietary tweak
+to the vmess handshake — so `jjv` hosts the app's embedded Go core (an Xray fork, out of the
+installed `.appex`) and drives it for both:
 
 ```
 jjv login / connect ─drives→ embedded core ─signed API→ JumpJump servers
 your apps → jjv SOCKS :1080 (split routing, stock xray) → masked core → JumpJump server
 ```
+
+**Open-source data plane.** The premium nodes are ordinary xray (vmess/vless + ws + mux); they
+differ from stock xray-core only in the vmess request header. `xray/` builds **xray-jjv** —
+upstream xray-core v26.9.9 plus exactly that delta — which carries the tunnel on a native
+binary with no proprietary core (no Wine, no Android lib). `jjv` uses it in place of the
+embedded core when present; this is what makes native Linux work. See `xray/README.md`.
 
 - `jjv-core` drives the core's signed API client (login, server list) and its masked
   tunnel (the SOCKS connector) — all without the app running.
@@ -99,11 +104,12 @@ The CLI is OS/arch-neutral Python; what varies is the native core it drives.
   `shared_preferences.json` (or point `JJV_CORE_URL` at an already-running core). See
   AGENTS.md for the daemon interface and the one tunnel detail still to confirm on real
   hardware.
-- **Linux** — no native core exists (JumpJump ships no Linux client). The Android APK's
-  `libgojni.so` loads and links on desktop Linux via shims, but its Android/bionic Go
-  runtime cannot initialize on glibc (TLS/cgo ABI mismatch), so it is not usable natively.
-  The Windows core *does* run under Wine (verified), so Linux works best by running the
-  Windows build under Wine/WSL2 — point `JJV_CORE_BIN` at `xvpnsdk.exe` under Wine.
+- **Linux** — supported natively via the open-source data plane. Build `xray/build.sh`
+  (`GOOS=linux GOARCH=amd64 ./build.sh`) to get `bin/xray-jjv`; `jjv` runs the tunnel on it
+  with no proprietary core. The signed **API** (login/getNodes) still needs the platform core
+  today — fetch node configs on macOS/Windows (the Windows core also runs under Wine), then
+  the native `xray-jjv` carries the traffic. A fully self-contained Linux client additionally
+  needs the API crypto reimplemented; the data plane is done.
 
 ## Limitations
 

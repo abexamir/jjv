@@ -74,6 +74,18 @@ DAEMON = bool(CORE_URL) or WIN
 CORE_BIN = Path(os.environ["JJV_CORE_BIN"]) if os.environ.get("JJV_CORE_BIN") else SHARE / "xvpnsdk.exe"
 DAEMON_PID, DAEMON_PORT = STATE / "daemon.pid", STATE / "daemon.port"
 
+# Open-source data plane. A patched xray-core (upstream v26.9.9 + the three vmess deltas the
+# JumpJump servers require, built by xray/build.sh) speaks the servers' protocol directly, so
+# the tunnel runs on an ordinary native binary with no proprietary core. It is a drop-in for
+# the masked core: it runs the node's coreConfig and serves the same masked SOCKS on CORE_PORT.
+# Chosen automatically where no proprietary core is runnable (e.g. Linux); force either way
+# with JJV_DATAPLANE=xray or =core. Point JJV_XRAY_CORE_BIN at the binary, or drop it in bin/.
+XRAY_CORE = (Path(os.environ["JJV_XRAY_CORE_BIN"]) if os.environ.get("JJV_XRAY_CORE_BIN")
+             else SHARE / "bin" / ("xray-jjv.exe" if WIN else "xray-jjv"))
+XRAY_CORE_PID = STATE / "xraycore.pid"
+XRAY_CORE_CONF = STATE / "xraycore.json"
+XRAY_CORE_LOG = STATE / "xraycore.log"
+
 # The installed app that carries the platform's core. Paths and the platform/channel
 # tags the server expects are the macOS defaults (the only core jjv currently hosts);
 # override via env to point at another install or to port to another platform's core.
@@ -829,7 +841,21 @@ def pid_of(pidfile, needle):
     return pid if needle in cmd else None
 
 
+def xray_dataplane():
+    """True when the patched open-source xray should carry the tunnel instead of the
+    proprietary masked core. Explicit via JJV_DATAPLANE=xray|core; otherwise auto: use it
+    when it is present and no proprietary core is runnable on this host (e.g. Linux)."""
+    want = os.environ.get("JJV_DATAPLANE", "").lower()
+    if want in ("xray", "patched-xray"):
+        return True
+    if want == "core":
+        return False
+    return XRAY_CORE.exists() and not DAEMON and not COREGW.exists()
+
+
 def core_running():
+    if xray_dataplane():  # tunnel is up when patched xray serves the masked SOCKS on CORE_PORT
+        return pid_of(XRAY_CORE_PID, "xray-jjv")
     if DAEMON:  # tunnel is up when the daemon serves the masked SOCKS on CORE_PORT
         return listening("127.0.0.1", CORE_PORT)
     return pid_of(CORE_PID, str(COREGW))
@@ -839,6 +865,8 @@ def start_core(node):
     """Bring up the masked tunnel for a native node and wait until its SOCKS is up."""
     if core_running():
         return
+    if xray_dataplane():
+        return start_xray_core(node)
     if DAEMON:
         name = node["name"]
         connopts = NATIVE / f"{name}.connopts.json"
@@ -882,7 +910,55 @@ def start_core(node):
     die(f"the masked core did not open its port; see {STATE / 'core.out'}")
 
 
+def start_xray_core(node):
+    """Run the patched open-source xray on the node's coreConfig, serving masked SOCKS on
+    CORE_PORT - a drop-in for the proprietary core. Uses the first channel of the saved
+    connopts (the fork's core load-balances several; one is enough to carry traffic)."""
+    name = node["name"]
+    connopts = NATIVE / f"{name}.connopts.json"
+    if not connopts.exists():
+        die(f"no native data for '{name}'; run `jjv connect` first")
+    if not XRAY_CORE.exists():
+        die(f"patched xray not found at {XRAY_CORE}; build it with xray/build.sh "
+            "(or set JJV_XRAY_CORE_BIN)")
+    nodes = (json.loads(connopts.read_text()).get("nodes") or [])
+    if not nodes:
+        die(f"no channels in native data for '{name}'; run `jjv connect` again")
+    cfg = json.loads(nodes[0]["coreConfig"])
+    for r in cfg.get("routing", {}).get("rules", []):
+        r.pop("ruleTag", None)  # the fork tolerates duplicate ruleTags; stock xray rejects them
+    write_private(XRAY_CORE_CONF, cfg)
+    if listening("127.0.0.1", CORE_PORT):
+        die(f"core port {CORE_PORT} is already in use")
+    env = dict(os.environ, XRAY_LOCATION_ASSET=str(CORE_ASSETS))
+    with open(XRAY_CORE_LOG, "w") as out:
+        os.chmod(XRAY_CORE_LOG, 0o600)
+        p = subprocess.Popen([str(XRAY_CORE), "run", "-c", str(XRAY_CORE_CONF)], env=env,
+                             stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                             start_new_session=True)
+    XRAY_CORE_PID.write_text(str(p.pid))
+    for _ in range(100):
+        if p.poll() is not None:
+            die("the patched xray data plane exited:\n" + XRAY_CORE_LOG.read_text()[-600:]
+                + "\nthe saved server may have expired; run `jjv connect` again")
+        if listening("127.0.0.1", CORE_PORT):
+            return
+        time.sleep(0.1)
+    p.terminate()
+    die(f"the patched xray did not open its port; see {XRAY_CORE_LOG}")
+
+
 def stop_core():
+    if xray_dataplane():
+        pid = pid_of(XRAY_CORE_PID, "xray-jjv")
+        if pid:
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(50):
+                if not listening("127.0.0.1", CORE_PORT):
+                    break
+                time.sleep(0.1)
+        XRAY_CORE_PID.unlink(missing_ok=True)
+        return
     if DAEMON:
         if daemon_alive():
             try:
@@ -945,7 +1021,7 @@ def cmd_up(a):
         die(f"xray did not open the port; see {LOG}")
     if s["listen"] not in ("127.0.0.1", "::1", "localhost"):
         print("warning: this proxy has no password and is reachable from your network", file=sys.stderr)
-    kind = "masked core" if node.get("native") else "direct"
+    kind = ("patched xray" if xray_dataplane() else "masked core") if node.get("native") else "direct"
     print(f"up: {node['name']} ({kind}) on socks5h://{s['listen']}:{s['port']}")
     if not node.get("native"):
         srv = endpoint(node["outbound"])[1]
@@ -984,7 +1060,7 @@ def cmd_status(_):
     s, pid, cpid = settings(), running(), core_running()
     print(f"state:   {'up (pid %d)' % pid if pid else 'down'}")
     if cpid:
-        print(f"core:    masked core up (pid {cpid}) on 127.0.0.1:{CORE_PORT}")
+        print(f"core:    {'patched xray' if xray_dataplane() else 'masked core'} up (pid {cpid}) on 127.0.0.1:{CORE_PORT}")
     print(f"node:    {s['node'] or '-'}")
     print(f"socks5:  {s['listen']}:{s['port']}")
     print(f"routing: {len(s['rules'])} rule(s), everything else {s['default']}")

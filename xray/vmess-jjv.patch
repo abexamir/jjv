@@ -1,0 +1,33 @@
+diff --git a/proxy/vmess/aead/encrypt.go b/proxy/vmess/aead/encrypt.go
+index a3faec7..181c24b 100644
+--- a/proxy/vmess/aead/encrypt.go
++++ b/proxy/vmess/aead/encrypt.go
+@@ -5,14 +5,13 @@ import (
+ 	"crypto/rand"
+ 	"encoding/binary"
+ 	"io"
+-	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/crypto"
+ )
+ 
+ func SealVMessAEADHeader(key [16]byte, data []byte) []byte {
+-	generatedAuthID := CreateAuthID(key[:], time.Now().Unix())
++	generatedAuthID := key // JJV fork: authid is the raw UUID in plaintext
+ 
+ 	connectionNonce := make([]byte, 8)
+ 	if _, err := io.ReadFull(rand.Reader, connectionNonce); err != nil {
+diff --git a/proxy/vmess/encoding/client.go b/proxy/vmess/encoding/client.go
+index e5b38d3..03e0ab7 100644
+--- a/proxy/vmess/encoding/client.go
++++ b/proxy/vmess/encoding/client.go
+@@ -94,7 +94,7 @@ func (c *ClientSession) EncodeRequestHeader(header *protocol.RequestHeader, writ
+ 	}
+ 
+ 	var fixedLengthCmdKey [16]byte
+-	copy(fixedLengthCmdKey[:], account.ID.CmdKey())
++	copy(fixedLengthCmdKey[:], account.ID.Bytes()) // JJV fork: AEAD base key + authid = raw UUID
+ 	vmessout := vmessaead.SealVMessAEADHeader(fixedLengthCmdKey, buffer.Bytes())
+ 	common.Must2(io.Copy(writer, bytes.NewReader(vmessout)))
+ 

@@ -17,3 +17,6 @@ nodes/
 native/
 __pycache__/
 *.pyc
+
+# xray-jjv build scratch (regenerate with xray/build.sh)
+/xray/.build/
