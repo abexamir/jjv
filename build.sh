@@ -26,4 +26,4 @@ ln -sf "$assets/geosite.dat" "$here/assets/geosite.dat"
 # 4. CLI on PATH.
 mkdir -p "$HOME/.local/bin"
 ln -sf "$here/jjv.py" "$HOME/.local/bin/jjv"
-echo "done. ensure ~/.local/bin is on PATH, then: jjv sync --wait"
+echo "done. ensure ~/.local/bin is on PATH, then: jjv bootstrap && jjv login"

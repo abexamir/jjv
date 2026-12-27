@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""jjv - command-line client for JumpJump VPN nodes: local SOCKS5 proxy, split routing, export.
+"""jjv - command-line client for JumpJump VPN: local SOCKS5 proxy, split routing, export.
 
-Connect to a server once in the official app, then `jjv sync` saves it. `jjv up`
-serves it as a local SOCKS5 proxy with your own split-routing rules - no app, no
-system-wide VPN.
+The app is never launched. `jjv login` authenticates your account, `jjv connect <code>`
+fetches a server and serves it as a local SOCKS5 proxy with your own split-routing
+rules - no app window, no system-wide VPN. (`jjv sync`, which captures a connection made
+in the app, still exists as a fallback.)
 
 JumpJump servers use a proprietary obfuscation ("finalmask") that only the app's own
 core speaks, so nodes run in "native" mode: jjv hosts the app's embedded core (via
-jjv-core) for the masked tunnel and layers split routing on top. `jjv export` only
-works for the rare node that also has a standard outbound.
+jjv-core) both for the signed API and for the masked tunnel. The app *binary* must be
+installed; it just never runs. `jjv export` only works for the rare node that also has a
+standard outbound.
 """
 import argparse
+import getpass
+import hashlib
 import ipaddress
 import json
 import os
@@ -34,6 +38,9 @@ XRAY = HOME / ".local/share/jjv/bin/xray"
 ASSETS = "/Applications/jumpjumpvpn.app/Contents/Resources/assets"
 # Native mode: host the app's own masked core (xray fork with finalmask) via jjv-core.
 NATIVE = CONF / "native"
+APICONF = CONF / "apiconfig.json"   # ApiServiceUpdateConfig argument (API endpoints + deviceId)
+DEVICE = CONF / "device.json"       # persisted device identity block
+SESSION = CONF / "session.json"     # {authorization, token, username, accountRole, ...}
 COREGW = HOME / ".local/share/jjv/jjv-core"
 CORE_ASSETS = HOME / ".local/share/jjv/assets"
 CORE_PID, CORE_LOG, CORE_JOB = STATE / "core.pid", STATE / "core.log", STATE / "core.job.json"
@@ -121,15 +128,189 @@ def logged_in():
     return APP_PLIST.exists() and bool(read_plist(APP_PLIST).get("flutter.alreadyLogin"))
 
 
-def cmd_login(_):
-    if logged_in():
-        print("the app already has a session; to switch accounts, log out in the app first")
-    else:
-        open_app()
-        print("log in using the app window; waiting...")
-        poll(logged_in)
-        print("logged in")
-    print("for a premium server: `jjv sync --wait`, then connect to it in the app")
+# ---------- app-independent API (drives the core's own signed API client) ----------
+# The core does all crypto/signing/transport; jjv supplies the logical request.
+# See AGENTS.md "App-independent API" for the full schema.
+
+ENVELOPE_FIELDS = ("deviceId", "appVer", "channel", "lang", "platform", "productId",
+                   "deviceModel", "deviceOs", "fingerprintRawDatas", "routerUserGeo")
+PAYLOAD_FIELDS = ("productId", "platform", "channel", "appVer", "lang", "deviceId",
+                  "deviceModel", "deviceOs", "deviceInfoV2", "fingerprintRawDatas",
+                  "routerUserGeo", "useOtherVpn")
+
+
+def device():
+    if not DEVICE.exists():
+        die("no device identity; run `jjv bootstrap` (needs the app installed)")
+    return json.loads(DEVICE.read_text())
+
+
+def device_payload(**extra):
+    d = device()
+    p = {k: d[k] for k in PAYLOAD_FIELDS if k in d}
+    p.update(extra)
+    return p
+
+
+def api_call(api_group, subpath, payload, timeout=30000):
+    """Run one signed API call through jjv-core and return the decoded body dict."""
+    if not APICONF.exists():
+        die("no API config; run `jjv bootstrap`")
+    if not COREGW.exists():
+        die(f"jjv-core is missing at {COREGW}")
+    d = device()
+    env = {"apiGroup": api_group, "urlSubPath": subpath, "method": "POST",
+           "timeout": timeout, "headers": {},
+           "bodyContent": json.dumps(payload, separators=(",", ":"))}
+    for f in ENVELOPE_FIELDS:
+        if f in d:
+            env[f] = d[f]
+    req = STATE / "api.req.json"
+    write_private(req, env)
+    try:
+        r = subprocess.run([str(COREGW), "api", str(APICONF), str(req)],
+                           capture_output=True, text=True, timeout=60)
+    finally:
+        req.unlink(missing_ok=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        die(f"API call failed ({subpath}):\n{r.stderr[-400:]}")
+    try:
+        return json.loads(json.loads(r.stdout)["response"]["bodyContent"])
+    except Exception:
+        die(f"API call to {subpath} returned no usable response:\n{r.stderr[-300:]}")
+
+
+def api_fail(body, what):
+    return die(f"{what} failed ({body.get('errorCode')}): {body.get('errorMessage')}")
+
+
+def save_session(uc):
+    write_private(SESSION, {k: uc.get(k) for k in (
+        "authorization", "token", "username", "accountId", "accountRole",
+        "memberLevel", "serviceName", "serviceExpireTime")})
+
+
+def require_session():
+    if not SESSION.exists():
+        die("not logged in; run `jjv login`")
+    return json.loads(SESSION.read_text())
+
+
+def refresh_auth():
+    """Call /data for a fresh authorization token + geo; update the stored session."""
+    s = require_session()
+    b = api_call("xapi", "/api/v1.0/data", device_payload(authorization=s["authorization"]))
+    if not b.get("success"):
+        die(f"session refresh failed ({b.get('errorCode')}: {b.get('errorMessage')}); "
+            "run `jjv login`")
+    data = b["data"]
+    save_session(data["userConfig"])
+    return data["userConfig"]["authorization"], data["userGeo"], data.get("appConfig", {})
+
+
+def cmd_login(a):
+    user = a.user or input("email: ").strip()
+    pw = a.password or getpass.getpass("password: ")
+    body = device_payload(username=user, password=hashlib.md5(pw.encode()).hexdigest())
+    b = api_call("xapi", "/api/v1.0/login", body)
+    if not b.get("success"):
+        api_fail(b, "login")
+    uc = b["data"]["userConfig"]
+    save_session(uc)
+    print("logged in: {} ({}, {}; until {})".format(
+        uc.get("username"), uc.get("accountRole"), uc.get("serviceName"),
+        uc.get("serviceExpireTime", "?")))
+
+
+def cmd_logout(_):
+    SESSION.unlink(missing_ok=True)
+    print("logged out")
+
+
+def cmd_whoami(_):
+    s = require_session()
+    print("{} - {}, {} (until {})".format(
+        s.get("username"), s.get("accountRole"), s.get("serviceName"),
+        s.get("serviceExpireTime", "?")))
+
+
+def cmd_bootstrap(_):
+    """Capture the API endpoints + device id from the installed app into jjv's config.
+    Keeps an existing device.json (it holds the device fingerprint)."""
+    p = read_plist(APP_PLIST)
+    raw = p.get("flutter.apiGroupConfig")
+    dev_id = p.get("flutter.deviceId")
+    if not raw or not dev_id:
+        die("the app's API config is not available; open the app once, then retry")
+    ag = json.loads(raw)
+    ag["deviceId"] = dev_id
+    write_private(APICONF, ag)
+    if not DEVICE.exists():
+        die("API config saved, but device.json (device fingerprint) is missing and cannot "
+            "be rebuilt from the plist; it must be captured from the app once")
+    d = device()
+    if d.get("deviceId") != dev_id:
+        print("warning: device.json deviceId does not match this machine's app", file=sys.stderr)
+    print("bootstrapped: API endpoints + device id saved")
+
+
+def save_api_node(key, nodes):
+    """Write jjv-core job files from getNodesV2 nodes. The requested SOCKS ports are
+    already baked into each coreConfig, so no remapping is needed. skipMeasure: the
+    connector builds channels from the config but the per-node measure URLs are
+    unreachable from a censored network, so skip measurement and use the first node."""
+    result = {"startId": int(time.time() * 1000), "timeout": 30000, "success": True,
+              "skipMeasure": True,
+              "nodes": [{"nodeId": n["nodeId"], "coreType": n["coreType"],
+                         "coreConfig": n["coreConfig"],
+                         "coreRuntimeEnvVars": n.get("coreRuntimeEnvVars", {}),
+                         "timeout": 30000, "success": True} for n in nodes]}
+    envtext = "\n".join(f"{k}={v}" for n in result["nodes"]
+                        for k, v in n["coreRuntimeEnvVars"].items())
+    NATIVE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_private(NATIVE / f"{key}.connopts.json", result)
+    (NATIVE / f"{key}.env").write_text(envtext)
+    os.chmod(NATIVE / f"{key}.env", 0o600)
+
+
+def cmd_connect(a):
+    """Fetch a server from the API (no app) and bring it up as the SOCKS proxy."""
+    g = {x["code"]: x for x in servers()}.get(a.code)
+    if not g:
+        die(f"no server '{a.code}'; see `jjv servers`")
+    auth, geo, appcfg = refresh_auth()
+    ru = {k: geo.get(k, "") for k in ("ip", "countryCode", "region", "location",
+                                      "isp", "ispLabel", "accountKey", "deviceid", "appServiceId")}
+    fetch = (appcfg.get("xvpnConfig", {}).get("proxyConnectorStartOptions", {})
+             .get("routerApiFetchNodeCount") or 4)
+    client = {"inboundsSocksPort": CORE_PORT, "inboundsDirectSocksPort": CORE_PORT + 1,
+              "outboundsByedpiSocksPort": CORE_PORT + 2, "outboundsDnsttPorts": [],
+              "logLevel": "warning", "platformOs": "macos",
+              "routingCountryCode": geo.get("countryCode", ""), "routingMode": "global",
+              "sniffingDomainsExcluded": [], "supportSniffOverrideDestination": True}
+    body = device_payload(authorization=auth, routerUserGeo=ru, groupParam=g["param"],
+                          callID=f"jjv-{int(time.time() * 1000)}", fetchCount=fetch,
+                          clientConfig=client)
+    b = api_call("xrouter", "/api/v1.0/getNodesV2", body)
+    if not b.get("success"):
+        api_fail(b, "fetch nodes")
+    nodes = [n for n in b["data"].get("nodes", []) if n.get("coreType") == "xray"]
+    if not nodes:
+        die("the server returned no xray node")
+    name = g.get("name") or a.code
+    key = slug(f"{name}-{g.get('code', '')}")
+    save_api_node(key, nodes)
+    write_private(NODES / f"{key}.json",
+                  {"name": key, "title": name, "country": g.get("country", ""),
+                   "synced": int(time.time()), "native": True,
+                   "coreOutbound": {"tag": "proxy", "protocol": "socks",
+                                    "settings": {"servers": [{"address": "127.0.0.1",
+                                                              "port": CORE_PORT}]}}})
+    s = settings()
+    s["node"] = key
+    write_private(SETTINGS, s)
+    print(f"fetched: {name} ({g.get('country', '')}) - {len(nodes)} node(s)")
+    (cmd_restart if (running() or core_running()) else cmd_up)(a)
 
 
 def last_connection():
@@ -247,8 +428,9 @@ def cmd_servers(a):
     q = (a.filter or "").lower()
     for g in servers():
         if q in f"{g['name']} {g['country']} {g['code']}".lower():
-            print("{:<28} {:<26} {:<8} {}".format(
-                g["name"], g["country"], ",".join(g["tags"] or []) or "-", g["congestion"]))
+            tier = "vip" if g.get("memberLevel") else "free"
+            print("{:<16} {:<26} {:<20} {:<5} {}".format(
+                g["code"], g["name"], g["country"], tier, g["congestion"]))
 
 
 # ---------- routing ----------
@@ -684,12 +866,21 @@ def main():
         c.set_defaults(fn=fn)
         return c
 
-    add("login", cmd_login, "log in through the official app")
+    c = add("login", cmd_login, "log in to your JumpJump account (no app needed)")
+    c.add_argument("-u", "--user", help="account email (prompted if omitted)")
+    c.add_argument("--password", help="password (prompted securely if omitted)")
+    add("logout", cmd_logout, "forget the stored session")
+    add("whoami", cmd_whoami, "show the logged-in account")
+    add("bootstrap", cmd_bootstrap, "capture API endpoints + device id from the app")
+    c = add("connect", cmd_connect, "fetch a server by code and bring it up (no app)")
+    c.add_argument("code", help="server code, from `jjv servers`")
+    c.add_argument("-p", "--port", type=int, help="SOCKS port (remembered; default 1080)")
+    c.add_argument("--listen", help="listen address (remembered; default 127.0.0.1)")
     add("sync", cmd_sync, "save the node from the app's last connection").add_argument(
         "-w", "--wait", action="store_true", help="open the app and wait for a new connection")
     add("nodes", cmd_nodes, "list saved nodes")
     add("use", cmd_use, "select a saved node").add_argument("name")
-    add("servers", cmd_servers, "list the servers the app offers").add_argument("filter", nargs="?")
+    add("servers", cmd_servers, "list the servers your account offers").add_argument("filter", nargs="?")
     for n, f, h in (("up", cmd_up, "start the SOCKS5 proxy"), ("restart", cmd_restart, "restart the proxy")):
         c = add(n, f, h)
         c.add_argument("-p", "--port", type=int, help="SOCKS port (remembered; default 1080)")

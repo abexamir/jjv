@@ -92,48 +92,90 @@ and object args (`objc_storeStrong`).
 - When testing, treat the saved node as sensitive. Don't upload configs to pastebins or
   external services.
 
-## Open task: drop the app entirely (login + server list in-CLI)
+## App-independent API — PROVEN recipe
 
-Goal: `jjv` picks servers and logs in without ever launching the official app. (The app
-*binary* is still needed — only its core speaks finalmask — but the app UI is not.)
+`jjv` logs in and fetches servers by driving the core's own API client — the app UI is
+never launched. (The app *binary* is still needed; only its core speaks finalmask.)
 
-Do **not** reimplement the API crypto in Python. The request body is brotli-compressed
-then AES-encrypted, the AES key rides in the `X-Nl-Crypto-Key` header, requests are
-signed, and the server rejects stale `appVer` (`errorCode 43004`). Reimplementing all of
-that is a perpetual cat-and-mouse.
+Do **not** reimplement the API crypto in Python: the body is brotli+AES, the AES key
+rides in `X-Nl-Crypto-Key`, requests are signed, and the server version-gates
+(`43004`). The core does all of that internally.
 
-Instead drive the core's own API client, which does the crypto/signing/version/endpoint
-rotation internally. Entrypoints (all on the dlopen'd core):
+### Entrypoints (on the dlopen'd core)
 
 - `XvpnmobilesdkInitApiService(id support)` — pass-through; give it the `Sup` object.
 - `BOOL XvpnmobilesdkApiServiceUpdateConfig(NSString* json, NSError**)` — seed with the
-  app plist's `flutter.apiGroupConfig` (keys: `apiGroupUrls`→{xapi,xlog,xrouter},
-  `fallbackApiGroupUrls`, timeouts) plus `deviceId`.
-- `NSString* XvpnmobilesdkApiServiceCallApi(NSString* reqJson, NSError**)` — the generic
-  call. Request fields (from the core's struct tags + a decrypted capture):
-  `apiGroup` (e.g. "xapi"), `apiPath`, `method`, `params`/`body`, `headers`, `deviceId`,
-  `userkey`, `platform`, `version`, `timeout`.
-- Helpers if needed: `InitApiConfigLoader`/`ApiConfigLoaderStart` (resolve live
-  endpoints), `InitNtpService`/`NtpServiceStart` (signing needs correct time),
-  `GetIpInfo`, `DnsCryptoLookupIp`.
+  app plist's `flutter.apiGroupConfig` verbatim (it has `apiGroupUrls`→{xapi,xlog,xrouter},
+  `fallbackApiGroupUrls`, timeouts) plus `deviceId`. Returns 1.
+- `NSString* XvpnmobilesdkApiServiceCallApi(NSString* reqJson, NSError**)` — the call.
+  Returns `{response:{statusCode,bodyContent,headers,...}, results:[...], error}`. The
+  API payload is inside `response.bodyContent` as a JSON string.
 
-Endpoints (from the core's API-call logger): `/api/v1.0/{login,data,status,config,getNodesV2}`.
+### The CallApiConfig envelope (this was the crux)
 
-Reusable session already on disk (no login needed to start): the app plist holds
-`flutter.userKey`, `flutter.authorization`, `flutter.deviceId`. So step 1 (server
-selection) can work with the stored session; step 2 (fresh CLI login) is another
-`CallApi` to `/login`.
+The request is an `ApiServiceCallApiConfig`, **not** the raw payload. Fields:
 
-Decrypted request plaintext schema (recovered via MITM, values redacted):
+- `apiGroup` — `"xapi"` for login/data/config/status; `"xrouter"` for getNodesV2.
+- `urlSubPath` — the path, e.g. `"/api/v1.0/login"` (NOT `apiPath`/`urlPath`).
+- `method` — `"POST"`.
+- `bodyContent` — **the actual API payload, JSON-stringified**. Spreading payload fields
+  at the top level instead makes the server throw `50001`.
+- `timeout`, `headers:{}`.
+- Device identity, repeated at envelope level for header/signing: `deviceId`, `appVer`,
+  `channel`, `lang`, `platform`, `productId`, `deviceModel`, `deviceOs`,
+  `fingerprintRawDatas`, `routerUserGeo`.
 
-- `/login`  → `{username, password, productId:10001, platform:"desktop-macos",
-  channel:"apple", appVer, lang, deviceId, deviceModel, deviceOs, deviceInfoV2:{countryCode,
-  languageCode,timezone,timezoneCountry}, fingerprintRawDatas:{...}, routerUserGeo:{...},
-  useOtherVpn}`
-- `/data`   → same, minus username/password, plus `authorization`. Returns user state +
-  available groups.
-- `/getNodesV2` → selects a group and returns its nodes **with credentials** (the
-  coreConfig that becomes `ProxyConnectorStart` options). Exact body not yet captured.
+### Payloads (go inside bodyContent)
+
+Device identity block (reuse the installed app's — from the plist / a capture):
+`{productId:10001, platform:"desktop-macos", channel:"apple", appVer, lang, deviceId,
+deviceModel, deviceOs, deviceInfoV2:{countryCode,languageCode,timezone,timezoneCountry},
+fingerprintRawDatas:{keychain,googleID,gsfID,mediaID,androidID}, routerUserGeo:{...},
+useOtherVpn:false}`.
+
+- **/api/v1.0/login** (xapi): device block + `username` + `password = md5(plaintext)`
+  (lowercase hex). → `data.userConfig.{authorization, token, accountRole, serviceName,...}`.
+- **/api/v1.0/data** (xapi): device block + `authorization`. → fresh `userConfig`
+  (new authorization/token) + `userGeo` (has `accountKey`, `appServiceId`) + full
+  `appConfig` (ntp addrs, directIps/Domains, proxyConnectorStartOptions incl.
+  `routerApiFetchNodeCount`).
+- **/api/v1.0/getNodesV2** (xrouter): device block + `authorization` +
+  `routerUserGeo`=the fresh `userGeo` from /data (accountKey/appServiceId matter;
+  a stale one → `500`) + `callID` (any unique string) + `fetchCount` (=4) +
+  `groupParam` = the chosen group's `param` string (from `flutter.groupInfos[i].group`;
+  wrong value → `52004 Group not exist`) + `clientConfig`
+  `{inboundsSocksPort, inboundsDirectSocksPort, outboundsByedpiSocksPort,
+  outboundsDnsttPorts:[], logLevel, platformOs:"macos", routingCountryCode, routingMode,
+  sniffingDomainsExcluded:[], supportSniffOverrideDestination}`. → `data.nodes[]`, each
+  `{id, nodeId, type, coreType, coreConfig, coreRuntimeEnvVars}` — exactly the
+  `ProxyConnectorStart` options + env for native connect.
+
+Groups: `flutter.groupInfos` (cached, ~291) → each `group` has
+`{id, name, code, param, country, memberLevel, ...}`. `param` is the getNodesV2 selector.
+Observed error codes: `50001` (payload at top level instead of bodyContent),
+`52004` (bad groupParam), `500` (stale routerUserGeo), `51005` (bad password),
+`43004` (stale appVer — only hit via a Python reimpl, not via the core).
+
+### Wiring (done)
+
+- `jjv-core api <config.json> <request.json>` runs one call (InitApiService →
+  UpdateConfig → CallApi) and prints the response JSON.
+- `jjv.py`: `api_call(group, subpath, payload)` builds the envelope and shells to it;
+  `login` (md5 password → /login → session.json), `whoami`, `logout`, `connect <code>`
+  (/data for fresh auth+geo → getNodesV2 for `group.param` → `save_api_node` →
+  `start_core` + xray front), `bootstrap` (refresh API endpoints + device id from the
+  app plist).
+- Config in `~/.config/jjv`: `apiconfig.json` (UpdateConfig arg: apiGroupConfig +
+  deviceId), `device.json` (device identity block, incl. fingerprint — reused from the
+  app so the account/device is recognized; a plain bootstrap cannot rebuild the
+  fingerprint, only the endpoints + deviceId), `session.json` (authorization/token/plan).
+
+Gotcha that cost time: `connect` must set `skipMeasure: true` in the connopts. The
+connector builds channels from the config/env fine, but with measurement on it probes
+each node's `measureUrl` (`*.listgoogle.com:8010`), unreachable from a censored network,
+and aborts with `node measure error`. The requested SOCKS ports in `clientConfig` are
+baked straight into each returned `coreConfig` (listen 127.0.0.1), so no port remap is
+needed on the getNodesV2 path.
 
 Build path: extend `jjv-core.m` with an `api` job mode (InitApiService → UpdateConfig →
 CallApi → print response), iterate the UpdateConfig/CallApi schema live until

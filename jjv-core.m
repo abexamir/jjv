@@ -1,6 +1,7 @@
 // jjv-core: host the JumpJump app's embedded Go core (xray fork with finalmask) standalone.
 // Opens the core's own SOCKS proxy (masked tunnel) without the app or a system VPN.
 // Usage: jjv-core <job.json>   where job.json = {"connopts":path,"env":path,"assets":dir,"socksPort":N,"log":path}
+//   or   jjv-core api <config.json> <request.json>   -> drives ApiServiceCallApi, prints the response JSON.
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <signal.h>
@@ -22,10 +23,43 @@ static void logline(NSString*s){ if(!LOGF)return; fputs([s UTF8String],LOGF); fp
 -(void)onProgressUpdated:(NSString*)a progress:(double)p info:(NSString*)i{}
 @end
 typedef BOOL(*b_s_e)(NSString*,NSError**);
+typedef NSString*(*s_s_e)(NSString*,NSError**);
 typedef BOOL(*b_conn)(NSString*,id,NSString*,NSError**);
 typedef void(*v_o)(id); typedef BOOL(*b0)(void);
 static NSString* rf(NSString*p){ return [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil]; }
+
+// api mode: InitApiService -> UpdateConfig(config) -> CallApi(request), print response JSON to stdout.
+static int run_api(const char*cfgPath,const char*reqPath){
+  H=dlopen([APPEXT UTF8String],RTLD_NOW|RTLD_GLOBAL);
+  if(!H){ fprintf(stderr,"jjv-core: dlopen failed: %s\n",dlerror()); return 3; }
+  Sup*s=[Sup new]; NSError*e=nil;
+  ((b_s_e)sym("XvpnmobilesdkInitGlobalLogger"))(@"{\"logLevel\":\"warning\"}",&e);
+  ((v_o)sym("XvpnmobilesdkInitApiService"))(s);
+  NSString*cfg=rf([NSString stringWithUTF8String:cfgPath]);
+  NSString*req=rf([NSString stringWithUTF8String:reqPath]);
+  if(!cfg||!req){ fprintf(stderr,"jjv-core: cannot read api config/request\n"); return 2; }
+  __block NSString*resp=nil; __block BOOL done=NO;
+  [NSThread detachNewThreadWithBlock:^{
+    NSError*ce=nil;
+    if(!((b_s_e)sym("XvpnmobilesdkApiServiceUpdateConfig"))(cfg,&ce))
+      fprintf(stderr,"jjv-core: UpdateConfig failed: %s\n",ce?[[ce description]UTF8String]:"?");
+    NSError*re=nil;
+    resp=((s_s_e)sym("XvpnmobilesdkApiServiceCallApi"))(req,&re);
+    if(re) fprintf(stderr,"jjv-core: CallApi error: %s\n",[[re description]UTF8String]);
+    done=YES; CFRunLoopStop(CFRunLoopGetMain());
+  }];
+  CFRunLoopRunInMode(kCFRunLoopDefaultMode,45,false);
+  if(!done){ fprintf(stderr,"jjv-core: api timeout\n"); return 1; }
+  printf("%s\n",resp?[resp UTF8String]:"");
+  return resp?0:1;
+}
+
 int main(int argc,char**argv){@autoreleasepool{
+  if(argc>=2 && strcmp(argv[1],"api")==0){
+    if(argc<4){ fprintf(stderr,"usage: jjv-core api <config.json> <request.json>\n"); return 2; }
+    setbuf(stderr,NULL);
+    return run_api(argv[2],argv[3]);
+  }
   if(argc<2){ fprintf(stderr,"usage: jjv-core <job.json>\n"); return 2; }
   setbuf(stderr,NULL);
   NSDictionary*job=[NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:[NSString stringWithUTF8String:argv[1]]] options:0 error:nil];
