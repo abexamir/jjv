@@ -193,36 +193,52 @@ Reference RE artifacts from a prior session (crypto scheme, decrypted captures, 
 
 ## Porting to other OSes
 
-`jjv.py` is OS/arch-neutral and env-overridable: `JJV_CORE_LIB` (core library path),
-`JJV_PREFS` (the app's prefs file), `JJV_APP`, `JJV_PLATFORM`/`JJV_CHANNEL`,
-`JJV_DEVICE_ID`. Paths use XDG on Linux and `%APPDATA%`/`%LOCALAPPDATA%` on Windows.
-`read_app_prefs()` reads a macOS plist or a Flutter `shared_preferences.json` (pick by
-suffix). What is per-OS is the native core host (`jjv-core`) and where the client keeps
-its core + prefs.
+`jjv.py` is OS/arch-neutral and env-overridable: `JJV_CORE_LIB` (macOS core library),
+`JJV_CORE_BIN`/`JJV_CORE_URL` (Windows core daemon), `JJV_PREFS` (the app's prefs file),
+`JJV_APP`, `JJV_PLATFORM`/`JJV_CHANNEL`, `JJV_DEVICE_ID`. Paths use XDG on Linux and
+`%APPDATA%`/`%LOCALAPPDATA%` on Windows. `read_app_prefs()` reads a macOS plist or a
+Flutter `shared_preferences.json` (pick by suffix). jjv drives the core two ways: the
+macOS `jjv-core` subprocess, or the Windows HTTP daemon (`DAEMON` branch).
 
-### Windows (native core — the tractable target)
+### Windows (core = a standalone HTTP daemon)
 
-JumpJump ships a real Windows client, so its core is native `windows/amd64` (no Android
-runtime issues). To finish the port, from an installed Windows client:
+The Windows client does NOT use a core DLL/FFI. Its core is `xvpnsdk.exe` — the same Go
+finalmask fork (xray-26.9.9 + sing-box), built as a **Fiber HTTP/JSON daemon** that the
+Flutter app spawns as a sidecar. Verified against the installed 3.5.2 client (run under
+Wine for inspection):
 
-1. Find the core DLL (the finalmask xray fork, a Go `c-shared` build) and the Flutter
-   `shared_preferences.json` (typically under `%APPDATA%\\<publisher>\\<app>\\` or the
-   install dir). Point `JJV_CORE_LIB` at the DLL and `JJV_PREFS` at the prefs.
-2. Inspect the DLL's exports (`dumpbin /exports`, or `nm`/`objdump` cross): expect either
-   gomobile-style `proxyxvpnmobilesdk__{InitApiService,ApiServiceUpdateConfig,
-   ApiServiceCallApi,InitGlobalLogger,InitProxyService,InitProxyConnector,
-   ProxyConnectorStart,GetCoreVersion,ProxyServiceIsRunning}` or clean `//export` C names.
-   Confirm the string ABI (gomobile `nstring {void* ptr; GoInt len}` vs Go `c-shared`
-   `GoString`/`*C.char`) and the support-callback interface for the tunnel.
-3. Build `jjv-core.exe` as the host (mirror `jjv-core.m`): two modes — `api <cfg> <req>`
-   (InitApiService → UpdateConfig → CallApi → print) and tunnel (`<job.json>`:
-   InitGlobalLogger → InitProxyService → InitProxyConnector → ProxyConnectorStart with
-   `skipMeasure:true`, implementing the support callbacks). A Python `ctypes` bridge inside
-   `jjv.py` is a viable alternative to a compiled host for the string-in/string-out API
-   calls (callbacks via `CFUNCTYPE`); avoids needing a C toolchain on Windows.
-4. `bootstrap` already generates `device.json` from the machine + prefs; `platform`
-   defaults to `desktop-windows`, `channel` `official`, `platformOs` `windows` — verify
-   against a real capture (the Windows client may use different tag strings).
+- Launch: `xvpnsdk.exe -http_addr 127.0.0.1:<port> [-parent_process_id <pid>] [-pprof_addr ..]`.
+  It prints a Fiber banner and serves ~46 routes. `-parent_process_id` makes it exit with
+  its parent (omit it to let jjv manage lifetime via a pidfile).
+- Routes are `/api/<snake_case(handlerName)>`, derived from the core's `on<Name>HttpHandler`
+  symbols, e.g. `onProxyConnectorStartHttpHandler` → `POST /api/proxy_connector_start`.
+  Request body = the payload **at top level** (same envelope/payload the macOS path builds);
+  reply = `{"data": …, "success": true}` or `{"errorMessage": …, "success": false}`.
+  `init_global_logger` is the one call that wraps its arg: `{"config":"<json string>"}`.
+- Key routes: `get_device_id` (the core manages its own device id), `init_global_logger`,
+  `ntp_service_get_now`, `api_service_update_config` (the apiGroupConfig), `api_service_call_api`
+  (login/data/getNodesV2 — returns `data.response.bodyContent`, a JSON string), `send_http_request`,
+  `proxy_connector_start`/`proxy_connector_stop`, `proxy_service_get_network_status`/
+  `get_traffic_summary`/`reset_run_time`, `set_global_*`, `stat`.
+
+How jjv drives it (implemented, `DAEMON` branch in `jjv.py`): `ensure_daemon()` launches/attaches
+`CORE_BIN` (or uses `JJV_CORE_URL`), calls `init_global_logger` + `api_service_update_config`
+once, then `api_call()` POSTs the envelope to `/api/api_service_call_api`; `start_core()` POSTs
+the connopts to `/api/proxy_connector_start` (SOCKS ports baked into each `coreConfig`, so the
+daemon opens `CORE_PORT` itself); `stop_core()` POSTs `proxy_connector_stop` and stops the daemon.
+
+Verified end-to-end against the real core (under Wine): daemon launch + `get_device_id`,
+`init_global_logger`, `api_service_update_config`, and `api_service_call_api` reaching the live
+API server and **decrypting** the signed response. Not yet exercised with a real account (would
+require sending credentials to the test box): a successful login/getNodesV2 and the exact
+`proxy_connector_start` field names. The login payload/envelope is identical to the macOS one,
+which is proven, so the remaining risk is only the tunnel request shape.
+
+Setup on an actual Windows box: install the client, set `JJV_CORE_BIN` to its `xvpnsdk.exe`
+and `JJV_PREFS` to its Flutter `shared_preferences.json`, build/fetch `xray.exe` into
+`%LOCALAPPDATA%\\jjv\\bin`, then `jjv bootstrap && jjv login && jjv connect <code>`. `bootstrap`
+reads `flutter.apiGroupConfig` from prefs and takes the device id from the daemon's
+`get_device_id`; `platform`/`channel` default to `desktop-windows`/`official`.
 
 ### Linux (not feasible natively)
 

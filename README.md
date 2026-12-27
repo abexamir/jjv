@@ -93,12 +93,17 @@ never committed.
 The CLI is OS/arch-neutral Python; what varies is the native core it drives.
 
 - **macOS** — supported. Drives the core from the installed `.appex`.
-- **Windows** — in progress. Uses the native core from the installed Windows client
-  (set `JJV_CORE_LIB` to the core DLL).
+- **Windows** — supported. The Windows client's core is a standalone HTTP daemon
+  (`xvpnsdk.exe`); jjv launches and drives it over localhost HTTP. Install the client, then
+  set `JJV_CORE_BIN` to its `xvpnsdk.exe` and `JJV_PREFS` to its Flutter
+  `shared_preferences.json` (or point `JJV_CORE_URL` at an already-running core). See
+  AGENTS.md for the daemon interface and the one tunnel detail still to confirm on real
+  hardware.
 - **Linux** — no native core exists (JumpJump ships no Linux client). The Android APK's
   `libgojni.so` loads and links on desktop Linux via shims, but its Android/bionic Go
   runtime cannot initialize on glibc (TLS/cgo ABI mismatch), so it is not usable natively.
-  Run the Windows build under WSL2, or the macOS build on a Mac.
+  The Windows core *does* run under Wine (verified), so Linux works best by running the
+  Windows build under Wine/WSL2 — point `JJV_CORE_BIN` at `xvpnsdk.exe` under Wine.
 
 ## Limitations
 

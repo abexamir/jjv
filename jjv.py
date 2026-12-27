@@ -25,6 +25,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
@@ -61,6 +62,17 @@ COREGW = SHARE / ("jjv-core.exe" if WIN else "jjv-core")
 CORE_ASSETS = SHARE / "assets"
 CORE_PID, CORE_LOG, CORE_JOB = STATE / "core.pid", STATE / "core.log", STATE / "core.job.json"
 CORE_PORT = 15490  # where the masked core's SOCKS listens; stock xray chains into it
+
+# Two ways jjv drives the core. On macOS it hosts the embedded library via the `jjv-core`
+# subprocess (one-shot `api` calls + a long-running tunnel job). On Windows the core ships
+# as a standalone daemon (`xvpnsdk.exe`, a Fiber HTTP/JSON server) that serves BOTH the
+# signed API and the masked tunnel over localhost HTTP; jjv drives it with plain HTTP.
+# Set JJV_CORE_URL to drive an already-running daemon (e.g. the Windows core under Wine);
+# otherwise on Windows jjv launches and manages JJV_CORE_BIN (the client's xvpnsdk.exe).
+CORE_URL = os.environ.get("JJV_CORE_URL")
+DAEMON = bool(CORE_URL) or WIN
+CORE_BIN = Path(os.environ["JJV_CORE_BIN"]) if os.environ.get("JJV_CORE_BIN") else SHARE / "xvpnsdk.exe"
+DAEMON_PID, DAEMON_PORT = STATE / "daemon.pid", STATE / "daemon.port"
 
 # The installed app that carries the platform's core. Paths and the platform/channel
 # tags the server expects are the macOS defaults (the only core jjv currently hosts);
@@ -196,6 +208,113 @@ def core_env():
     return e
 
 
+# ---------- core daemon (Windows: xvpnsdk.exe over HTTP) ----------
+# Routes are /api/<snake_case of the core's on<Name>HttpHandler>. The request body is the
+# payload at top level (JSON); the reply is {"data": ..., "success": true} or
+# {"errorMessage": ..., "success": false}. init_global_logger is the one call that wraps
+# its argument as {"config": "<json string>"}.
+_configured = False
+
+
+def daemon_base():
+    if CORE_URL:
+        return CORE_URL.rstrip("/")
+    try:
+        return "http://127.0.0.1:%d" % int(DAEMON_PORT.read_text())
+    except (FileNotFoundError, ValueError):
+        return "http://127.0.0.1:8600"
+
+
+def daemon_call(route, obj, timeout=90):
+    """POST one core route and return its `data` (or raise with the core's message)."""
+    req = urllib.request.Request(
+        daemon_base() + "/api/" + route, data=json.dumps(obj).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as f:
+        r = json.loads(f.read().decode())
+    if not r.get("success"):
+        raise RuntimeError(r.get("errorMessage") or "core error")
+    return r.get("data")
+
+
+def daemon_alive():
+    try:
+        daemon_call("get_device_id", {}, timeout=4)
+        return True
+    except Exception:
+        return False
+
+
+def daemon_device_id():
+    return daemon_call("get_device_id", {}, timeout=10)
+
+
+def ensure_daemon():
+    """Make sure a core daemon is up and configured (logger + API endpoints). Returns the
+    base URL. External daemons (JJV_CORE_URL) are used as-is; otherwise jjv launches and
+    tracks CORE_BIN via a pidfile, like it does the macOS core."""
+    global _configured
+    if not daemon_alive():
+        if CORE_URL:
+            die(f"no core daemon at {CORE_URL}; start the core, e.g. "
+                f"`xvpnsdk.exe -http_addr {CORE_URL.split('//')[-1]}`")
+        if not CORE_BIN.exists():
+            die(f"core daemon not found at {CORE_BIN}; set JJV_CORE_BIN to the installed "
+                "client's xvpnsdk.exe")
+        port = free_port()
+        STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with open(STATE / "daemon.out", "w") as out:
+            os.chmod(STATE / "daemon.out", 0o600)
+            p = subprocess.Popen([str(CORE_BIN), "-http_addr", f"127.0.0.1:{port}"],
+                                 stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                 start_new_session=True)
+        DAEMON_PORT.write_text(str(port))
+        DAEMON_PID.write_text(str(p.pid))
+        for _ in range(100):
+            if p.poll() is not None:
+                die("the core daemon exited at startup:\n"
+                    + (STATE / "daemon.out").read_text()[-600:])
+            if daemon_alive():
+                break
+            time.sleep(0.1)
+        else:
+            die("the core daemon did not answer on its port")
+        _configured = False
+    if not _configured:
+        daemon_call("init_global_logger", {"config": json.dumps({"logLevel": "warning"})})
+        if APICONF.exists():
+            daemon_call("api_service_update_config", json.loads(APICONF.read_text()))
+        _configured = True
+    return daemon_base()
+
+
+def daemon_pid():
+    try:
+        pid = int(DAEMON_PID.read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    return pid if daemon_alive() else None
+
+
+def stop_daemon():
+    pid = daemon_pid()
+    if pid and not CORE_URL:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    DAEMON_PID.unlink(missing_ok=True)
+    DAEMON_PORT.unlink(missing_ok=True)
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
 def device():
     if not DEVICE.exists():
         die("no device identity; run `jjv bootstrap` (needs the app installed)")
@@ -222,6 +341,21 @@ def api_call(api_group, subpath, payload, timeout=30000):
     for f in ENVELOPE_FIELDS:
         if f in d:
             env[f] = d[f]
+    if DAEMON:  # Windows core daemon: one HTTP call; same envelope, same response shape
+        ensure_daemon()
+        for attempt in range(3):
+            try:
+                data = daemon_call("api_service_call_api", env, timeout=timeout / 1000 + 30)
+            except Exception as e:
+                last = str(e)[-300:]
+                time.sleep(1)
+                continue
+            if data.get("error"):
+                last = data["error"]
+                time.sleep(1)
+                continue
+            return json.loads(data["response"]["bodyContent"])
+        die(f"API call to {subpath} failed after retries: {last}")
     req = STATE / "api.req.json"
     write_private(req, env)
     last = ""
@@ -353,6 +487,9 @@ def build_device(prev=None):
     the fingerprint is generated once and kept stable."""
     p = read_app_prefs()
     device_id = p.get("flutter.deviceId") or os.environ.get("JJV_DEVICE_ID")
+    if not device_id and DAEMON:  # the Windows core manages its own device id
+        ensure_daemon()
+        device_id = daemon_device_id()
     if not device_id:
         die("no device id found; open the app once (or set JJV_DEVICE_ID), then retry")
     app_ver = p.get("flutter.appVersionNew")
@@ -693,13 +830,30 @@ def pid_of(pidfile, needle):
 
 
 def core_running():
+    if DAEMON:  # tunnel is up when the daemon serves the masked SOCKS on CORE_PORT
+        return listening("127.0.0.1", CORE_PORT)
     return pid_of(CORE_PID, str(COREGW))
 
 
 def start_core(node):
-    """Launch jjv-core for a native node and wait until its masked SOCKS is up."""
+    """Bring up the masked tunnel for a native node and wait until its SOCKS is up."""
     if core_running():
         return
+    if DAEMON:
+        name = node["name"]
+        connopts = NATIVE / f"{name}.connopts.json"
+        if not connopts.exists():
+            die(f"no native data for '{name}'; run `jjv connect` first")
+        ensure_daemon()
+        # The daemon's proxy_connector_start takes the same options the macOS connector
+        # does (startId, nodes[] with coreConfig/coreRuntimeEnvVars, skipMeasure); the
+        # SOCKS ports are baked into each coreConfig, so it opens CORE_PORT itself.
+        daemon_call("proxy_connector_start", json.loads(connopts.read_text()), timeout=60)
+        for _ in range(100):
+            if listening("127.0.0.1", CORE_PORT):
+                return
+            time.sleep(0.1)
+        die(f"the masked core did not open its port; see {STATE / 'daemon.out'}")
     if not COREGW.exists():
         die(f"jjv-core is missing at {COREGW}")
     name = node["name"]
@@ -729,6 +883,14 @@ def start_core(node):
 
 
 def stop_core():
+    if DAEMON:
+        if daemon_alive():
+            try:
+                daemon_call("proxy_connector_stop", {}, timeout=15)
+            except Exception:
+                pass
+        stop_daemon()
+        return
     pid = core_running()
     if not pid:
         return
