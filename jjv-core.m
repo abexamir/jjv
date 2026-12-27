@@ -5,7 +5,11 @@
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <signal.h>
-static NSString* APPEXT=@"/Applications/jumpjumpvpn.app/Contents/PlugIns/jumpjumpvpn.service.appex/Contents/MacOS/jumpjumpvpn.service";
+static NSString* core_lib(void){
+  const char* e=getenv("JJV_CORE_LIB");
+  if(e && *e) return [NSString stringWithUTF8String:e];
+  return @"/Applications/jumpjumpvpn.app/Contents/PlugIns/jumpjumpvpn.service.appex/Contents/MacOS/jumpjumpvpn.service";
+}
 static void* H; static FILE* LOGF;
 static void* sym(const char*n){ void*p=dlsym(H,n); if(!p){fprintf(stderr,"jjv-core: missing symbol %s\n",n); exit(3);} return p; }
 static void logline(NSString*s){ if(!LOGF)return; fputs([s UTF8String],LOGF); fputc('\n',LOGF); fflush(LOGF); }
@@ -30,7 +34,7 @@ static NSString* rf(NSString*p){ return [NSString stringWithContentsOfFile:p enc
 
 // api mode: InitApiService -> UpdateConfig(config) -> CallApi(request), print response JSON to stdout.
 static int run_api(const char*cfgPath,const char*reqPath){
-  H=dlopen([APPEXT UTF8String],RTLD_NOW|RTLD_GLOBAL);
+  H=dlopen([core_lib() UTF8String],RTLD_NOW|RTLD_GLOBAL);
   if(!H){ fprintf(stderr,"jjv-core: dlopen failed: %s\n",dlerror()); return 3; }
   Sup*s=[Sup new]; NSError*e=nil;
   ((b_s_e)sym("XvpnmobilesdkInitGlobalLogger"))(@"{\"logLevel\":\"warning\"}",&e);
@@ -71,7 +75,7 @@ int main(int argc,char**argv){@autoreleasepool{
     setenv([[kv substringToIndex:r.location]UTF8String],[[kv substringFromIndex:r.location+1]UTF8String],1);
   }
   chdir([job[@"assets"] UTF8String]);            // core loads geoip.dat/geosite.dat from cwd
-  H=dlopen([APPEXT UTF8String],RTLD_NOW|RTLD_GLOBAL);
+  H=dlopen([core_lib() UTF8String],RTLD_NOW|RTLD_GLOBAL);
   if(!H){ fprintf(stderr,"jjv-core: dlopen failed: %s\n",dlerror()); return 3; }
   Sup*s=[Sup new]; NSError*e=nil;
   ((b_s_e)sym("XvpnmobilesdkInitGlobalLogger"))(@"{\"logLevel\":\"warning\"}",&e);

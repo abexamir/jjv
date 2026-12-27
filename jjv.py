@@ -29,27 +29,59 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 HOME = Path.home()
-CONF = HOME / ".config/jjv"
+HOST_OS = {"darwin": "macos", "linux": "linux"}.get(
+    sys.platform, "windows" if os.name == "nt" else sys.platform)
+WIN = HOST_OS == "windows"
+
+
+def _base(var, *fallback):
+    return Path(os.environ[var]) if os.environ.get(var) else Path(*fallback)
+
+
+# Config/state/data dirs: XDG on Linux, %APPDATA%/%LOCALAPPDATA% on Windows, same paths
+# on macOS. Each overridable by env.
+if WIN:
+    _cfg = _base("APPDATA", HOME, "AppData", "Roaming")
+    _dat = _base("LOCALAPPDATA", HOME, "AppData", "Local")
+    CONF, STATE, SHARE = _cfg / "jjv", _dat / "jjv" / "state", _dat / "jjv"
+else:
+    CONF = _base("XDG_CONFIG_HOME", HOME, ".config") / "jjv"
+    STATE = _base("XDG_STATE_HOME", HOME, ".local", "state") / "jjv"
+    SHARE = _base("XDG_DATA_HOME", HOME, ".local", "share") / "jjv"
 NODES = CONF / "nodes"
 SETTINGS = CONF / "config.json"
-STATE = HOME / ".local/state/jjv"
 RUNCONF, PIDFILE, LOG = STATE / "run.json", STATE / "xray.pid", STATE / "xray.log"
-XRAY = HOME / ".local/share/jjv/bin/xray"
-APP_BUNDLE = "/Applications/jumpjumpvpn.app"
-APP_INFO = APP_BUNDLE + "/Contents/Info.plist"
-ASSETS = APP_BUNDLE + "/Contents/Resources/assets"
+XRAY = SHARE / "bin" / ("xray.exe" if WIN else "xray")
 # Native mode: host the app's own masked core (xray fork with finalmask) via jjv-core.
 NATIVE = CONF / "native"
 APICONF = CONF / "apiconfig.json"   # ApiServiceUpdateConfig argument (API endpoints + deviceId)
 DEVICE = CONF / "device.json"       # persisted device identity block
 SESSION = CONF / "session.json"     # {authorization, token, username, accountRole, ...}
-COREGW = HOME / ".local/share/jjv/jjv-core"
-CORE_ASSETS = HOME / ".local/share/jjv/assets"
+COREGW = SHARE / ("jjv-core.exe" if WIN else "jjv-core")
+CORE_ASSETS = SHARE / "assets"
 CORE_PID, CORE_LOG, CORE_JOB = STATE / "core.pid", STATE / "core.log", STATE / "core.job.json"
 CORE_PORT = 15490  # where the masked core's SOCKS listens; stock xray chains into it
+
+# The installed app that carries the platform's core. Paths and the platform/channel
+# tags the server expects are the macOS defaults (the only core jjv currently hosts);
+# override via env to point at another install or to port to another platform's core.
 APP = "app.jumpjumpvpn.jumpjumpvpn"
+_APP_DEFAULTS = {"macos": "/Applications/jumpjumpvpn.app"}
+APP_BUNDLE = os.environ.get("JJV_APP", _APP_DEFAULTS.get(HOST_OS, ""))
+APP_INFO = APP_BUNDLE + "/Contents/Info.plist"
+ASSETS = APP_BUNDLE + "/Contents/Resources/assets"
+CORE_LIB = os.environ.get("JJV_CORE_LIB", (
+    APP_BUNDLE + "/Contents/PlugIns/jumpjumpvpn.service.appex/Contents/MacOS/jumpjumpvpn.service"
+    if HOST_OS == "macos" else ""))
+_PLATFORM_TAGS = {"macos": ("desktop-macos", "apple"),
+                  "linux": ("desktop-linux", "official"),
+                  "windows": ("desktop-windows", "official")}
+PLATFORM_TAG = os.environ.get("JJV_PLATFORM") or _PLATFORM_TAGS.get(HOST_OS, ("desktop-" + HOST_OS, "official"))[0]
+CHANNEL_TAG = os.environ.get("JJV_CHANNEL") or _PLATFORM_TAGS.get(HOST_OS, (None, "official"))[1]
 GROUP_PLIST = HOME / f"Library/Group Containers/group.{APP}/Library/Preferences/group.{APP}.plist"
 APP_PLIST = HOME / f"Library/Containers/{APP}/Data/Library/Preferences/{APP}.plist"
+# Where the app stores its Flutter prefs (deviceId, apiGroupConfig, groupInfos).
+APP_PREFS = Path(os.environ["JJV_PREFS"]) if os.environ.get("JJV_PREFS") else APP_PLIST
 PROXY_PROTOCOLS = ("vless", "vmess", "trojan", "shadowsocks")
 DEFAULTS = {"node": None, "listen": "127.0.0.1", "port": 1080, "default": "proxy", "rules": []}
 ACTIONS = ("proxy", "direct", "block")
@@ -85,8 +117,23 @@ def read_plist(path):
         die("macOS blocked access to the app's data; allow your terminal under Privacy & Security")
 
 
+def read_app_prefs():
+    """The installed app's stored Flutter prefs (deviceId, apiGroupConfig, groupInfos),
+    as a flat dict of 'flutter.<key>' -> value. macOS keeps them in a plist; other
+    platforms keep a shared_preferences JSON (point JJV_PREFS at it)."""
+    if APP_PREFS.suffix == ".plist":
+        return read_plist(APP_PREFS)
+    try:
+        data = json.loads(APP_PREFS.read_text())
+    except FileNotFoundError:
+        die("app prefs not found; set JJV_PREFS to the app's shared_preferences file "
+            "(open the app once so it exists)")
+    # Flutter's shared_preferences JSON stores keys already prefixed with 'flutter.'
+    return data
+
+
 def servers():
-    return [json.loads(x)["group"] for x in read_plist(APP_PLIST).get("flutter.groupInfos", [])]
+    return [json.loads(x)["group"] for x in read_app_prefs().get("flutter.groupInfos", [])]
 
 
 # ---------- nodes ----------
@@ -141,6 +188,14 @@ PAYLOAD_FIELDS = ("productId", "platform", "channel", "appVer", "lang", "deviceI
                   "routerUserGeo", "useOtherVpn")
 
 
+def core_env():
+    """Environment for the jjv-core host: tells it which core library to load."""
+    e = dict(os.environ)
+    if CORE_LIB:
+        e["JJV_CORE_LIB"] = CORE_LIB
+    return e
+
+
 def device():
     if not DEVICE.exists():
         die("no device identity; run `jjv bootstrap` (needs the app installed)")
@@ -173,7 +228,7 @@ def api_call(api_group, subpath, payload, timeout=30000):
     try:
         for attempt in range(3):  # the API hosts rotate; a single call can hit a dead one
             r = subprocess.run([str(COREGW), "api", str(APICONF), str(req)],
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True, timeout=60, env=core_env())
             if r.returncode == 0 and r.stdout.strip():
                 try:
                     return json.loads(json.loads(r.stdout)["response"]["bodyContent"])
@@ -248,31 +303,72 @@ def _sh(*cmd):
         return ""
 
 
+def _timezone():
+    off = -(time.altzone if (time.daylight and time.localtime().tm_isdst) else time.timezone) // 3600
+    if os.path.islink("/etc/localtime"):
+        tzid = os.readlink("/etc/localtime").split("zoneinfo/")[-1]
+    else:
+        try:
+            import datetime
+            tzid = datetime.datetime.now().astimezone().tzname() or time.tzname[0]
+        except Exception:
+            tzid = time.tzname[0] if time.tzname else "UTC"
+    return "UTC{:+d}".format(off), tzid
+
+
+def _region_lang():
+    loc = os.environ.get("LC_ALL") or os.environ.get("LANG") or ""
+    m = re.match(r"([A-Za-z]{2})(?:[_-]([A-Za-z]{2}))?", loc)
+    lang = (m.group(1).lower() if m else "")
+    region = (m.group(2).upper() if m and m.group(2) else "")
+    if HOST_OS == "macos" and (not lang or not region):
+        lang = lang or re.sub(r"[^a-z]", "", _sh("defaults", "read", "-g",
+                              "AppleLanguages").lower().split('"')[-1].split("-")[0])[:2]
+        region = region or (_sh("defaults", "read", "-g", "AppleLocale").split("_")[-1] or "US")[:2].upper()
+    return (lang or "en"), (region or "US")
+
+
+def _device_os():
+    import platform as pf
+    if HOST_OS == "macos":
+        build = _sh("sw_vers", "-buildVersion")
+        ver = _sh("sw_vers", "-productVersion") or pf.mac_ver()[0]
+        return f"Version {ver} (Build {build})" if build else f"Version {ver}"
+    if HOST_OS == "windows":
+        return pf.platform()
+    return f"{pf.system()} {pf.release()}"
+
+
+def _device_model():
+    import platform as pf
+    if HOST_OS == "macos":
+        return _sh("sysctl", "-n", "hw.model") or "Mac"
+    return pf.node() or pf.machine() or HOST_OS
+
+
 def build_device(prev=None):
-    """Assemble a device identity from this machine + the installed app. The server
-    identifies the device by `deviceId` (the app's own, which is already registered),
-    not by the fingerprint, so the fingerprint is generated once and kept stable."""
-    p = read_plist(APP_PLIST)
-    device_id = p.get("flutter.deviceId")
+    """Assemble a device identity from this machine + the installed app, using only the
+    stdlib (no OS-specific shelling except macOS enrichment). The server identifies the
+    device by `deviceId` (the app's own, already registered), not by the fingerprint, so
+    the fingerprint is generated once and kept stable."""
+    p = read_app_prefs()
+    device_id = p.get("flutter.deviceId") or os.environ.get("JJV_DEVICE_ID")
     if not device_id:
-        die("the app has no device id yet; open the app once (no need to log in), then retry")
-    ver = _sh("/usr/bin/defaults", "read", APP_INFO, "CFBundleShortVersionString")
-    app_ver = p.get("flutter.appVersionNew") or int(re.sub(r"\D", "", ver) or 0)
-    off = -(time.altzone if time.localtime().tm_isdst else time.timezone) // 3600
-    tzid = (os.readlink("/etc/localtime").split("zoneinfo/")[-1]
-            if os.path.islink("/etc/localtime") else "UTC")
-    region = (_sh("/usr/bin/defaults", "read", "-g", "AppleLocale").split("_")[-1] or "US")[:2]
-    lang = (_sh("/usr/bin/defaults", "read", "-g", "AppleLanguages") or "en")
-    lang = re.sub(r"[^a-z]", "", lang.lower().split("-")[0].split('"')[-1])[:2] or "en"
+        die("no device id found; open the app once (or set JJV_DEVICE_ID), then retry")
+    app_ver = p.get("flutter.appVersionNew")
+    if not app_ver and HOST_OS == "macos":
+        app_ver = int(re.sub(r"\D", "", _sh("/usr/bin/defaults", "read", APP_INFO,
+                                            "CFBundleShortVersionString")) or 0)
+    app_ver = int(app_ver or os.environ.get("JJV_APP_VER", 0))
+    tz, tzid = _timezone()
+    lang, region = _region_lang()
     keychain = (prev or {}).get("fingerprintRawDatas", {}).get("keychain") or os.urandom(16).hex()
     return {
-        "productId": 10001, "platform": "desktop-macos", "channel": "apple",
-        "appVer": int(app_ver), "lang": lang, "deviceId": device_id,
-        "deviceModel": _sh("sysctl", "-n", "hw.model") or "Mac",
-        "deviceOs": "Version {} (Build {})".format(_sh("sw_vers", "-productVersion"),
-                                                    _sh("sw_vers", "-buildVersion")),
-        "deviceInfoV2": {"countryCode": region.upper(), "languageCode": lang,
-                         "timezone": "UTC{:+d}".format(off), "timezoneCountry": tzid},
+        "productId": 10001, "platform": PLATFORM_TAG, "channel": CHANNEL_TAG,
+        "appVer": app_ver, "lang": lang, "deviceId": device_id,
+        "deviceModel": _device_model(), "deviceOs": _device_os(),
+        "deviceInfoV2": {"countryCode": region, "languageCode": lang,
+                         "timezone": tz, "timezoneCountry": tzid},
         "fingerprintRawDatas": {"keychain": keychain, "googleID": "", "gsfID": "",
                                 "mediaID": "", "androidID": ""},
         "routerUserGeo": {}, "useOtherVpn": False,
@@ -283,7 +379,7 @@ def cmd_bootstrap(_):
     """Generate jjv's device identity from this machine + the installed app, and capture
     the API endpoints. Self-contained: no data from any other machine is needed. Safe to
     re-run; it keeps a device.json's existing fingerprint."""
-    p = read_plist(APP_PLIST)
+    p = read_app_prefs()
     raw = p.get("flutter.apiGroupConfig")
     if not raw:
         die("the app's API config is not available; open the app once, then retry")
@@ -328,7 +424,7 @@ def cmd_connect(a):
              .get("routerApiFetchNodeCount") or 4)
     client = {"inboundsSocksPort": CORE_PORT, "inboundsDirectSocksPort": CORE_PORT + 1,
               "outboundsByedpiSocksPort": CORE_PORT + 2, "outboundsDnsttPorts": [],
-              "logLevel": "warning", "platformOs": "macos",
+              "logLevel": "warning", "platformOs": HOST_OS,
               "routingCountryCode": geo.get("countryCode", ""), "routingMode": "global",
               "sniffingDomainsExcluded": [], "supportSniffOverrideDestination": True}
     body = device_payload(authorization=auth, routerUserGeo=ru, groupParam=g["param"],
@@ -617,7 +713,7 @@ def start_core(node):
                              "assets": str(CORE_ASSETS), "socksPort": CORE_PORT, "log": str(CORE_LOG)})
     with open(STATE / "core.out", "w") as out:
         os.chmod(STATE / "core.out", 0o600)
-        p = subprocess.Popen([str(COREGW), str(CORE_JOB)], stdin=subprocess.DEVNULL,
+        p = subprocess.Popen([str(COREGW), str(CORE_JOB)], env=core_env(), stdin=subprocess.DEVNULL,
                              stdout=out, stderr=out, start_new_session=True)
     CORE_PID.write_text(str(p.pid))
     for _ in range(100):
