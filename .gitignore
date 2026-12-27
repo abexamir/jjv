@@ -1,0 +1,14 @@
+# Build outputs (regenerate with ./build.sh)
+/bin/
+/jjv-core
+*.o
+
+# Local geo data (symlinked from the installed app)
+/assets/
+
+# Never commit: captured account data lives under ~/.config/jjv, but guard anyway
+*.connopts.json
+*.env
+config.json
+nodes/
+native/

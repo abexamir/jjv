@@ -1,0 +1,707 @@
+#!/usr/bin/env python3
+"""jjv - command-line client for JumpJump VPN nodes: local SOCKS5 proxy, split routing, export.
+
+Connect to a server once in the official app, then `jjv sync` saves it. `jjv up`
+serves it as a local SOCKS5 proxy with your own split-routing rules - no app, no
+system-wide VPN.
+
+JumpJump servers use a proprietary obfuscation ("finalmask") that only the app's own
+core speaks, so nodes run in "native" mode: jjv hosts the app's embedded core (via
+jjv-core) for the masked tunnel and layers split routing on top. `jjv export` only
+works for the rare node that also has a standard outbound.
+"""
+import argparse
+import ipaddress
+import json
+import os
+import plistlib
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import quote, urlencode
+
+HOME = Path.home()
+CONF = HOME / ".config/jjv"
+NODES = CONF / "nodes"
+SETTINGS = CONF / "config.json"
+STATE = HOME / ".local/state/jjv"
+RUNCONF, PIDFILE, LOG = STATE / "run.json", STATE / "xray.pid", STATE / "xray.log"
+XRAY = HOME / ".local/share/jjv/bin/xray"
+ASSETS = "/Applications/jumpjumpvpn.app/Contents/Resources/assets"
+# Native mode: host the app's own masked core (xray fork with finalmask) via jjv-core.
+NATIVE = CONF / "native"
+COREGW = HOME / ".local/share/jjv/jjv-core"
+CORE_ASSETS = HOME / ".local/share/jjv/assets"
+CORE_PID, CORE_LOG, CORE_JOB = STATE / "core.pid", STATE / "core.log", STATE / "core.job.json"
+CORE_PORT = 15490  # where the masked core's SOCKS listens; stock xray chains into it
+APP = "app.jumpjumpvpn.jumpjumpvpn"
+GROUP_PLIST = HOME / f"Library/Group Containers/group.{APP}/Library/Preferences/group.{APP}.plist"
+APP_PLIST = HOME / f"Library/Containers/{APP}/Data/Library/Preferences/{APP}.plist"
+PROXY_PROTOCOLS = ("vless", "vmess", "trojan", "shadowsocks")
+DEFAULTS = {"node": None, "listen": "127.0.0.1", "port": 1080, "default": "proxy", "rules": []}
+ACTIONS = ("proxy", "direct", "block")
+
+
+def die(msg):
+    sys.exit(f"jjv: {msg}")
+
+
+def write_private(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(str(tmp), str(path))
+
+
+def settings():
+    s = dict(DEFAULTS, rules=[])
+    if SETTINGS.exists():
+        s.update(json.loads(SETTINGS.read_text()))
+    return s
+
+
+def read_plist(path):
+    try:
+        with open(path, "rb") as f:
+            return plistlib.load(f)
+    except FileNotFoundError:
+        die(f"app data not found ({path.name}); open the JumpJump VPN app and log in first")
+    except PermissionError:
+        die("macOS blocked access to the app's data; allow your terminal under Privacy & Security")
+
+
+def servers():
+    return [json.loads(x)["group"] for x in read_plist(APP_PLIST).get("flutter.groupInfos", [])]
+
+
+# ---------- nodes ----------
+
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "node"
+
+
+def load_node(name=None):
+    name = name or settings()["node"]
+    if not name:
+        die("no node selected; run `jjv sync`")
+    path = NODES / f"{slug(name)}.json"
+    if not path.exists():
+        die(f"no saved node '{name}'; see `jjv nodes`")
+    return json.loads(path.read_text())
+
+
+def open_app():
+    if subprocess.run(["open", "-b", APP]).returncode:
+        die("could not open the JumpJump VPN app")
+
+
+def poll(check, timeout=600):
+    end = time.time() + timeout
+    try:
+        while time.time() < end:
+            if check():
+                return
+            time.sleep(1)
+    except KeyboardInterrupt:
+        die("cancelled")
+    die("timed out")
+
+
+def logged_in():
+    return APP_PLIST.exists() and bool(read_plist(APP_PLIST).get("flutter.alreadyLogin"))
+
+
+def cmd_login(_):
+    if logged_in():
+        print("the app already has a session; to switch accounts, log out in the app first")
+    else:
+        open_app()
+        print("log in using the app window; waiting...")
+        poll(logged_in)
+        print("logged in")
+    print("for a premium server: `jjv sync --wait`, then connect to it in the app")
+
+
+def last_connection():
+    p = read_plist(GROUP_PLIST)
+    return p.get("vpn_connect_id"), p.get("vpn_connect_finished.result")
+
+
+def cmd_sync(a):
+    if a.wait:
+        before = last_connection()
+        open_app()
+        print("pick a server and connect in the app; waiting...")
+        poll(lambda: last_connection()[0] != before[0] and last_connection()[1] != before[1])
+    raw = last_connection()[1]
+    if not raw:
+        die("the app has no saved connection; connect once in the app, then retry")
+    result = json.loads(raw)
+    nodes = result.get("nodes", [])
+    xray_nodes = [n for n in nodes if n.get("coreType") == "xray"]
+    if not xray_nodes:
+        kinds = ", ".join(sorted({n.get("coreType", "?") for n in nodes})) or "none"
+        die(f"the app's last connection uses no xray node (cores: {kinds})")
+    primary = xray_nodes[0]
+    core = json.loads(primary["coreConfig"])
+    outs = [o for o in core["outbounds"] if o["protocol"] in PROXY_PROTOCOLS]
+    by_id = {g["id"]: g for g in servers()}
+    attrs = (primary.get("channels") or [{}])[0].get("nodeAttrs", {})
+    group = by_id.get(attrs.get("groupId"), {})
+    name = group.get("name") or attrs.get("groupCode") or primary["nodeId"]
+    key = slug(f"{name}-{group.get('code', '')}")
+    node = {"name": key, "title": name, "country": group.get("country", ""),
+            "synced": int(time.time()), "native": True,
+            "coreOutbound": {"tag": "proxy", "protocol": "socks",
+                             "settings": {"servers": [{"address": "127.0.0.1", "port": CORE_PORT}]}}}
+    if outs:  # keep the raw proxy outbound too, so `jjv export` can emit links/sing-box
+        node["outbound"] = outs[0]
+    save_native(key, result)
+    write_private(NODES / f"{key}.json", node)
+    s = settings()
+    s["node"] = key
+    write_private(SETTINGS, s)
+    print(f"saved: {key} (native: masked core)")
+    if not outs:
+        print("note: this node has no standard outbound, so `jjv export` is unavailable for it")
+    if running() or core_running():
+        print("run `jjv restart` to apply")
+    if a.wait:
+        print("you can disconnect in the app now")
+
+
+def save_native(key, result):
+    """Store the job files jjv-core needs: the connect options and the runtime env,
+    with the core's SOCKS remapped to a fixed loopback port."""
+    result = json.loads(json.dumps(result))  # deep copy
+    result["skipMeasure"] = True
+    env = dict(e.split("=", 1) for n in result["nodes"]
+               for e in [f"{k}={v}" for k, v in n.get("coreRuntimeEnvVars", {}).items()])
+    old_socks = env.get("XVPN_INBOUNDS_SOCKS_PORT")
+    old_direct = env.get("XVPN_INBOUNDS_DIRECT_SOCKS_PORT")
+    portmap = {}
+    if old_socks:
+        portmap[int(old_socks)] = CORE_PORT
+    if old_direct:
+        portmap[int(old_direct)] = CORE_PORT + 1
+    for n in result["nodes"]:
+        ev = n.get("coreRuntimeEnvVars", {})
+        if old_socks:
+            ev["XVPN_INBOUNDS_SOCKS_PORT"] = str(CORE_PORT)
+        if old_direct:
+            ev["XVPN_INBOUNDS_DIRECT_SOCKS_PORT"] = str(CORE_PORT + 1)
+        cfg = json.loads(n["coreConfig"])
+        for ib in cfg.get("inbounds", []):
+            if ib.get("listen") in ("::1", "127.0.0.1", "localhost"):
+                ib["listen"] = "127.0.0.1"
+            if ib.get("port") in portmap:
+                ib["port"] = portmap[ib["port"]]
+        n["coreConfig"] = json.dumps(cfg)
+    envtext = "\n".join(f"{k}={v}" for n in result["nodes"]
+                        for k, v in n.get("coreRuntimeEnvVars", {}).items())
+    NATIVE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_private(NATIVE / f"{key}.connopts.json", result)
+    (NATIVE / f"{key}.env").write_text(envtext)
+    os.chmod(NATIVE / f"{key}.env", 0o600)
+
+
+def cmd_nodes(_):
+    cur = settings()["node"]
+    files = sorted(NODES.glob("*.json"))
+    if not files:
+        die("no saved nodes; run `jjv sync`")
+    for f in files:
+        n = json.loads(f.read_text())
+        if n.get("outbound"):
+            st = n["outbound"].get("streamSettings", {})
+            desc = "{}+{}+{}".format(n["outbound"]["protocol"], st.get("network", "tcp"),
+                                     st.get("security") or "no-tls")
+        else:
+            desc = "masked-core"
+        print("{} {:<30} {:<18} {}synced {}".format(
+            "*" if n["name"] == cur else " ", n["name"], desc,
+            "[native] " if n.get("native") else "",
+            time.strftime("%Y-%m-%d", time.localtime(n["synced"]))))
+
+
+def cmd_use(a):
+    s = settings()
+    s["node"] = load_node(a.name)["name"]
+    write_private(SETTINGS, s)
+    print(f"selected: {s['node']}" + ("; run `jjv restart` to apply" if running() else ""))
+
+
+def cmd_servers(a):
+    q = (a.filter or "").lower()
+    for g in servers():
+        if q in f"{g['name']} {g['country']} {g['code']}".lower():
+            print("{:<28} {:<26} {:<8} {}".format(
+                g["name"], g["country"], ",".join(g["tags"] or []) or "-", g["congestion"]))
+
+
+# ---------- routing ----------
+
+def rule_kind(target):
+    """Return ('ip'|'domain', xray matcher)."""
+    if target.startswith("geoip:"):
+        return "ip", target
+    if target.startswith(("geosite:", "full:", "keyword:", "regexp:", "domain:")):
+        return "domain", target
+    try:
+        ipaddress.ip_network(target, strict=False)
+        return "ip", target
+    except ValueError:
+        pass
+    d = target[2:] if target.startswith("*.") else target
+    if not re.fullmatch(r"[\w-]+(\.[\w-]+)*", d):
+        die(f"not a domain, IP range or geosite:/geoip: matcher: {target}")
+    return "domain", "domain:" + d.lower()
+
+
+def build(node, s):
+    # Native nodes proxy into the masked core (jjv-core) over a local SOCKS hop;
+    # other nodes use their own outbound directly.
+    out = json.loads(json.dumps(node.get("coreOutbound") if node.get("native") else node["outbound"]))
+    out["tag"] = "proxy"
+    rules, has_ip = [], False
+    for r in s["rules"]:
+        kind, m = rule_kind(r["target"])
+        has_ip |= kind == "ip"
+        if m.startswith("keyword:"):
+            m = m[len("keyword:"):]
+        rules.append({kind: [m], "outboundTag": r["action"]})
+    rules.append({"ip": ["geoip:private"], "outboundTag": "direct"})
+    # The first outbound is xray's default. A catch-all rule would match before IPs are resolved.
+    outs = [out, {"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}]
+    outs.sort(key=lambda o: o["tag"] != s["default"])
+    conf = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "tag": "socks", "protocol": "socks", "listen": s["listen"], "port": s["port"],
+            "settings": {"auth": "noauth", "udp": True},
+            "sniffing": {"enabled": True, "routeOnly": True, "destOverride": ["http", "tls", "quic"]}}],
+        "outbounds": outs,
+        "routing": {"domainStrategy": "AsIs", "rules": rules}}
+    if has_ip:
+        # IP rules need hostnames resolved. Resolve through the tunnel, not local DNS.
+        conf["routing"]["domainStrategy"] = "IPIfNonMatch"
+        conf["dns"] = {"tag": "dns", "servers": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "tcp://8.8.8.8"]}
+        rules.insert(0, {"inboundTag": ["dns"], "outboundTag": "proxy"})
+    return conf
+
+
+def xray(*args, **kw):
+    if not XRAY.exists():
+        die(f"xray is missing at {XRAY}")
+    return dict(args=[str(XRAY), *args], env=dict(os.environ, XRAY_LOCATION_ASSET=ASSETS), **kw)
+
+
+def check_conf(conf):
+    path = STATE / "check.json"
+    write_private(path, conf)
+    try:
+        p = subprocess.run(**xray("run", "-test", "-c", str(path)),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    finally:
+        path.unlink()
+    if p.returncode:
+        die("xray rejected the config:\n" + p.stdout.strip().splitlines()[-1])
+
+
+def cmd_rule(a):
+    s = settings()
+    if a.op == "list":
+        for r in s["rules"]:
+            print(f"{r['action']:<7} {r['target']}")
+        print(f"{s['default']:<7} (everything else)")
+        return
+    if a.op == "default":
+        if a.args not in (["proxy"], ["direct"]):
+            die("usage: jjv rule default proxy|direct")
+        s["default"] = a.args[0]
+    elif a.op == "clear":
+        s["rules"] = []
+    elif a.op == "rm":
+        if not a.args:
+            die("usage: jjv rule rm TARGET...")
+        gone = set(a.args) - {r["target"] for r in s["rules"]}
+        if gone:
+            die("no such rule: " + ", ".join(sorted(gone)))
+        s["rules"] = [r for r in s["rules"] if r["target"] not in a.args]
+    else:
+        if not a.args:
+            die(f"usage: jjv rule {a.op} TARGET...")
+        for t in a.args:
+            rule_kind(t)
+            s["rules"] = [r for r in s["rules"] if r["target"] != t]
+            s["rules"].append({"action": a.op, "target": t})
+    if s["node"] and XRAY.exists():
+        check_conf(build(load_node(), s))
+    write_private(SETTINGS, s)
+    print("saved" + ("; run `jjv restart` to apply" if running() else ""))
+
+
+# ---------- process ----------
+
+def running():
+    """PID of our xray, or None. Checks the command line so a reused PID is never touched."""
+    return pid_of(PIDFILE, str(RUNCONF))
+
+
+def pid_of(pidfile, needle):
+    """PID in pidfile only if its command line still contains needle; else None."""
+    try:
+        pid = int(pidfile.read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    cmd = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)],
+                         stdout=subprocess.PIPE, universal_newlines=True).stdout
+    return pid if needle in cmd else None
+
+
+def core_running():
+    return pid_of(CORE_PID, str(COREGW))
+
+
+def start_core(node):
+    """Launch jjv-core for a native node and wait until its masked SOCKS is up."""
+    if core_running():
+        return
+    if not COREGW.exists():
+        die(f"jjv-core is missing at {COREGW}")
+    name = node["name"]
+    connopts = NATIVE / f"{name}.connopts.json"
+    envf = NATIVE / f"{name}.env"
+    if not connopts.exists():
+        die(f"no native data for '{name}'; run `jjv sync` while connected in the app")
+    if listening("127.0.0.1", CORE_PORT):
+        die(f"core port {CORE_PORT} is already in use")
+    write_private(CORE_JOB, {"connopts": str(connopts), "env": str(envf),
+                             "assets": str(CORE_ASSETS), "socksPort": CORE_PORT, "log": str(CORE_LOG)})
+    with open(STATE / "core.out", "w") as out:
+        os.chmod(STATE / "core.out", 0o600)
+        p = subprocess.Popen([str(COREGW), str(CORE_JOB)], stdin=subprocess.DEVNULL,
+                             stdout=out, stderr=out, start_new_session=True)
+    CORE_PID.write_text(str(p.pid))
+    for _ in range(100):
+        if p.poll() is not None:
+            tail = (STATE / "core.out").read_text()[-600:]
+            die(f"the masked core failed to start:\n{tail}\n"
+                "the saved server may have expired; run `jjv sync --wait`")
+        if listening("127.0.0.1", CORE_PORT):
+            return
+        time.sleep(0.1)
+    p.terminate()
+    die(f"the masked core did not open its port; see {STATE / 'core.out'}")
+
+
+def stop_core():
+    pid = core_running()
+    if not pid:
+        return
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(50):
+        if not core_running():
+            break
+        time.sleep(0.1)
+    CORE_PID.unlink(missing_ok=True)
+    CORE_JOB.unlink(missing_ok=True)
+
+
+def listening(host, port):
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    try:
+        socket.create_connection((host, port), 0.5).close()
+        return True
+    except OSError:
+        return False
+
+
+def cmd_up(a):
+    if running():
+        die("already running; use `jjv restart`")
+    s = settings()
+    if getattr(a, "port", None):
+        s["port"] = a.port
+    if getattr(a, "listen", None):
+        s["listen"] = a.listen
+    node = load_node()
+    if listening(s["listen"], s["port"]):
+        die(f"port {s['port']} is already in use; pick another with --port")
+    if node.get("native"):
+        start_core(node)
+    conf = build(node, s)
+    check_conf(conf)
+    write_private(SETTINGS, s)
+    write_private(RUNCONF, conf)
+    with open(LOG, "w") as log:
+        os.chmod(LOG, 0o600)
+        p = subprocess.Popen(**xray("run", "-c", str(RUNCONF)), stdin=subprocess.DEVNULL,
+                             stdout=log, stderr=log, start_new_session=True)
+    PIDFILE.write_text(str(p.pid))
+    for _ in range(50):
+        if p.poll() is not None:
+            die("xray exited:\n" + LOG.read_text()[-500:])
+        if listening(s["listen"], s["port"]):
+            break
+        time.sleep(0.1)
+    else:
+        p.terminate()
+        die(f"xray did not open the port; see {LOG}")
+    if s["listen"] not in ("127.0.0.1", "::1", "localhost"):
+        print("warning: this proxy has no password and is reachable from your network", file=sys.stderr)
+    kind = "masked core" if node.get("native") else "direct"
+    print(f"up: {node['name']} ({kind}) on socks5h://{s['listen']}:{s['port']}")
+    if not node.get("native"):
+        srv = endpoint(node["outbound"])[1]
+        try:
+            socket.create_connection((srv["address"], srv["port"]), 5).close()
+        except OSError:
+            print("warning: the node is not reachable, it may have expired; get a new one with "
+                  "`jjv sync --wait`", file=sys.stderr)
+
+
+def cmd_down(_):
+    pid = running()
+    if not pid and not core_running():
+        print("not running")
+        return
+    if pid:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(50):
+            if not running():
+                break
+            time.sleep(0.1)
+        else:
+            die(f"xray (pid {pid}) did not stop")
+        PIDFILE.unlink(missing_ok=True)
+        RUNCONF.unlink(missing_ok=True)
+    stop_core()
+    print("down")
+
+
+def cmd_restart(a):
+    cmd_down(a)
+    cmd_up(a)
+
+
+def cmd_status(_):
+    s, pid, cpid = settings(), running(), core_running()
+    print(f"state:   {'up (pid %d)' % pid if pid else 'down'}")
+    if cpid:
+        print(f"core:    masked core up (pid {cpid}) on 127.0.0.1:{CORE_PORT}")
+    print(f"node:    {s['node'] or '-'}")
+    print(f"socks5:  {s['listen']}:{s['port']}")
+    print(f"routing: {len(s['rules'])} rule(s), everything else {s['default']}")
+
+
+def trace(proxy=None):
+    cmd = ["curl", "-sS", "-m", "20", "--noproxy", "*"]
+    if proxy:
+        cmd = ["curl", "-sS", "-m", "20", "-x", proxy]
+    p = subprocess.run(cmd + ["https://www.cloudflare.com/cdn-cgi/trace"],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    f = dict(x.split("=", 1) for x in p.stdout.splitlines() if "=" in x)
+    return (f"{f['ip']} ({f['loc']})", True) if "ip" in f else (f"failed: {p.stderr.strip()}", False)
+
+
+def cmd_test(_):
+    if not running():
+        die("not running; start it with `jjv up`")
+    c = json.loads(RUNCONF.read_text())["inbounds"][0]
+    host = {"0.0.0.0": "127.0.0.1", "::": "[::1]", "::1": "[::1]"}.get(c["listen"], c["listen"])
+    print("without proxy:", trace()[0])
+    text, ok = trace(f"socks5h://{host}:{c['port']}")
+    print("through proxy:", text)
+    if not ok:
+        sys.exit(1)
+
+
+# ---------- export ----------
+
+def endpoint(out):
+    """Flatten an xray outbound to (protocol, server settings, user settings)."""
+    st, proto = out["settings"], out["protocol"]
+    if proto in ("vless", "vmess"):
+        v = st["vnext"][0]
+        return proto, v, v["users"][0]
+    return proto, st["servers"][0], st["servers"][0]
+
+
+def transport(out):
+    st = out.get("streamSettings", {})
+    net, sec = st.get("network", "tcp"), st.get("security") or "none"
+    net = {"raw": "tcp", "websocket": "ws"}.get(net, net)
+    if net not in ("tcp", "ws", "grpc", "httpupgrade"):
+        die(f"export does not support the '{net}' transport; use `--format xray`")
+    if sec not in ("none", "tls", "reality"):
+        die(f"export does not support '{sec}' security; use `--format xray`")
+    t = st.get(net + "Settings") or (st.get("rawSettings") if net == "tcp" else None) or {}
+    if net == "tcp" and (t.get("header") or {}).get("type", "none") != "none":
+        die("export does not support TCP header obfuscation; use `--format xray`")
+    host = t.get("host") or (t.get("headers") or {}).get("Host") or ""
+    return net, sec, t, host, st.get(sec + "Settings") or {}
+
+
+def to_link(node):
+    out = node["outbound"]
+    proto, srv, user = endpoint(out)
+    addr = f"[{srv['address']}]" if ":" in srv["address"] else srv["address"]
+    tag = quote("JJ " + node["title"])
+    net, sec, t, host, tls = transport(out)
+    if proto == "shadowsocks":
+        import base64
+        cred = base64.urlsafe_b64encode(f"{user['method']}:{user['password']}".encode()).decode().rstrip("=")
+        return f"ss://{cred}@{addr}:{srv['port']}#{tag}"
+    if proto == "vmess":
+        import base64
+        v = {"v": "2", "ps": "JJ " + node["title"], "add": srv["address"], "port": str(srv["port"]),
+             "id": user["id"], "aid": str(user.get("alterId", 0)), "scy": user.get("security", "auto"),
+             "net": net, "type": "none", "host": host, "path": t.get("path") or t.get("serviceName", ""),
+             "tls": "tls" if sec == "tls" else "", "sni": tls.get("serverName", "")}
+        return "vmess://" + base64.b64encode(json.dumps(v).encode()).decode()
+    q = {"type": net, "security": sec}
+    if proto == "vless":
+        q["encryption"] = user.get("encryption", "none")
+        q["flow"] = user.get("flow", "")
+    q.update(host=host, path=t.get("path", ""), serviceName=t.get("serviceName", ""),
+             sni=tls.get("serverName", ""), fp=tls.get("fingerprint", ""),
+             alpn=",".join(tls.get("alpn") or []), pbk=tls.get("publicKey") or tls.get("password", ""),
+             sid=tls.get("shortId", ""))
+    if tls.get("allowInsecure"):
+        q["allowInsecure"] = "1"
+    q = {k: v for k, v in q.items() if v}
+    secret = user["id"] if proto == "vless" else user["password"]
+    return f"{proto}://{quote(secret, safe='')}@{addr}:{srv['port']}?{urlencode(q, quote_via=quote)}#{tag}"
+
+
+def to_singbox(node, s):
+    out = node["outbound"]
+    proto, srv, user = endpoint(out)
+    net, sec, t, host, tls = transport(out)
+    o = {"type": proto, "tag": "proxy", "server": srv["address"], "server_port": srv["port"]}
+    if proto == "vless":
+        if user.get("encryption", "none") != "none":
+            die("sing-box does not support VLESS encryption; use `--format xray`")
+        o.update(uuid=user["id"], packet_encoding="xudp")
+        if user.get("flow"):
+            o["flow"] = user["flow"]
+    elif proto == "vmess":
+        o.update(uuid=user["id"], security=user.get("security", "auto"),
+                 alter_id=user.get("alterId", 0), packet_encoding="xudp")
+    else:
+        o["password"] = user["password"]
+        if proto == "shadowsocks":
+            o["method"] = user["method"]
+    if net == "grpc":
+        o["transport"] = {"type": "grpc", "service_name": t.get("serviceName", "")}
+    elif net != "tcp":
+        path = t.get("path") or "/"
+        tr = o["transport"] = {"type": net}
+        early = re.search(r"[?&]ed=(\d+)", path) if net == "ws" else None
+        if early:
+            path = re.sub(r"\?&?$", "", re.sub(r"(?<=[?&])ed=\d+&?", "", path)).rstrip("&")
+            tr.update(max_early_data=int(early.group(1)), early_data_header_name="Sec-WebSocket-Protocol")
+        tr["path"] = path
+        if host:
+            tr.update({"headers": {"Host": host}} if net == "ws" else {"host": host})
+    if sec != "none":
+        x = o["tls"] = {"enabled": True, "server_name": tls.get("serverName") or host or srv["address"]}
+        if tls.get("alpn"):
+            x["alpn"] = tls["alpn"]
+        if tls.get("allowInsecure"):
+            x["insecure"] = True
+        if tls.get("fingerprint") or sec == "reality":
+            x["utls"] = {"enabled": True, "fingerprint": tls.get("fingerprint") or "chrome"}
+        if sec == "reality":
+            x["reality"] = {"enabled": True, "public_key": tls.get("publicKey") or tls.get("password", ""),
+                            "short_id": tls.get("shortId", "")}
+    rules, skipped = [{"action": "sniff"}], []
+    for r in s["rules"]:
+        kind, m = rule_kind(r["target"])
+        if m.startswith("geo"):
+            skipped.append(m)
+            continue
+        key, val = "ip_cidr", m
+        if kind == "domain":
+            pre, val = m.split(":", 1)
+            key = {"domain": "domain_suffix", "full": "domain",
+                   "keyword": "domain_keyword", "regexp": "domain_regex"}[pre]
+        act = {"action": "reject"} if r["action"] == "block" else {"outbound": r["action"]}
+        rules.append(dict({key: [val]}, **act))
+    if skipped:
+        print("note: not carried into the sing-box config: " + ", ".join(skipped), file=sys.stderr)
+    rules.append({"ip_is_private": True, "outbound": "direct"})
+    return {
+        "log": {"level": "warn"},
+        "dns": {"servers": [{"type": "local", "tag": "local"}]},
+        "inbounds": [{"type": "mixed", "tag": "in", "listen": s["listen"], "listen_port": s["port"]}],
+        "outbounds": [o, {"type": "direct", "tag": "direct"}],
+        "route": {"rules": rules, "final": s["default"], "default_domain_resolver": "local"}}
+
+
+def cmd_export(a):
+    node, s = load_node(a.name), settings()
+    if a.format in ("link", "sing-box") and not node.get("outbound"):
+        die(f"'{node['name']}' is a masked (finalmask) node; its obfuscation is not expressible "
+            "as a standard link or sing-box config. Use it with `jjv up` (native mode).")
+    if a.format == "link":
+        text = to_link(node)
+    else:
+        conf = to_singbox(node, s) if a.format == "sing-box" else build(node, s)
+        text = json.dumps(conf, indent=2, ensure_ascii=False)
+    if a.output:
+        path = Path(a.output)
+        if path.exists():
+            die(f"{path} already exists")
+        with os.fdopen(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(text + "\n")
+        print(f"wrote {path} (contains your credentials)")
+    else:
+        print(text)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="jjv", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", metavar="command")
+    sub.required = True
+
+    def add(name, fn, help_):
+        c = sub.add_parser(name, help=help_, description=help_)
+        c.set_defaults(fn=fn)
+        return c
+
+    add("login", cmd_login, "log in through the official app")
+    add("sync", cmd_sync, "save the node from the app's last connection").add_argument(
+        "-w", "--wait", action="store_true", help="open the app and wait for a new connection")
+    add("nodes", cmd_nodes, "list saved nodes")
+    add("use", cmd_use, "select a saved node").add_argument("name")
+    add("servers", cmd_servers, "list the servers the app offers").add_argument("filter", nargs="?")
+    for n, f, h in (("up", cmd_up, "start the SOCKS5 proxy"), ("restart", cmd_restart, "restart the proxy")):
+        c = add(n, f, h)
+        c.add_argument("-p", "--port", type=int, help="SOCKS port (remembered; default 1080)")
+        c.add_argument("--listen", help="listen address (remembered; default 127.0.0.1)")
+    add("down", cmd_down, "stop the proxy")
+    add("status", cmd_status, "show current state")
+    add("test", cmd_test, "compare your IP with and without the proxy")
+    c = add("rule", cmd_rule, "split routing: first matching rule wins")
+    c.add_argument("op", choices=("list",) + ACTIONS + ("rm", "clear", "default"))
+    c.add_argument("args", nargs="*", metavar="TARGET",
+                   help="example.com, 10.0.0.0/8, geosite:netflix, geoip:ir, full:, keyword:, regexp:")
+    c = add("export", cmd_export, "export a node for other clients (contains credentials)")
+    c.add_argument("name", nargs="?")
+    c.add_argument("-f", "--format", choices=("link", "sing-box", "xray"), default="link")
+    c.add_argument("-o", "--output")
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
