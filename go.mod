@@ -61,7 +61,7 @@ require (
 )
 
 // xray-core tags v26.x but its module path has no /v26 suffix (upstream versioning
-// quirk), so it cannot be required by version. We point at a local patched checkout
-// instead: xray/build.sh clones Xray-core v26.9.9 into xray/.build/xray-core and applies
-// xray/vmess-jjv.patch. Run ./build.sh (or xray/setup-core.sh) before `go build`.
-replace github.com/xtls/xray-core => ./xray/.build/xray-core
+// quirk), so it cannot be required by version. It is vendored — patched — at
+// third_party/xray-core (Xray-core v26.9.9 + xray/vmess-jjv.patch: raw-UUID vmess
+// authid/AEAD key, non-TLS vless/trojan allowed), so `go build` is self-contained.
+replace github.com/xtls/xray-core => ./third_party/xray-core
