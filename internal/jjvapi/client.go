@@ -1,0 +1,140 @@
+package jjvapi
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/abexamir/jjv/internal/jjvconf"
+)
+
+const userAgent = "req/v3 (https://github.com/imroc/req)"
+
+// Request is one signed API call. BodyContent is the JSON-stringified payload (the device
+// identity block plus per-endpoint fields such as authorization or groupParam); the crypto
+// and headers are added here.
+type Request struct {
+	ApiGroup    string // "xapi" (login/data) or "xrouter" (getNodesV2)
+	UrlSubPath  string // e.g. "/api/v1.0/login"
+	Method      string // defaults to POST
+	TimeoutMS   int
+	BodyContent string
+}
+
+// Response is a decoded API result: the HTTP status plus the parsed (decrypted) body.
+type Response struct {
+	StatusCode int
+	Body       map[string]any
+	Raw        string
+}
+
+// Success reports whether the API body's "success" field is true.
+func (r Response) Success() bool {
+	b, _ := r.Body["success"].(bool)
+	return b
+}
+
+// ErrCode returns the business error code (e.g. "51005"), if any.
+func (r Response) ErrCode() string {
+	switch v := r.Body["errorCode"].(type) {
+	case string:
+		return v
+	case float64:
+		return fmt.Sprintf("%.0f", v)
+	}
+	return ""
+}
+
+// ErrMsg returns the business error message, if any.
+func (r Response) ErrMsg() string {
+	s, _ := r.Body["errorMessage"].(string)
+	return s
+}
+
+// Call performs one signed API call through the pure-Go crypto path (no proprietary core).
+// It tries each URL in the endpoint group in turn — the API hosts rotate, so a single call
+// can hit a dead one — and returns the first successfully decrypted response.
+func Call(cfg jjvconf.ApiConfig, keys jjvconf.CryptoKeys, req Request) (Response, error) {
+	urls := cfg.ApiGroupUrls[req.ApiGroup]
+	if len(urls) == 0 {
+		urls = cfg.FallbackApiGroupUrls[req.ApiGroup]
+	}
+	if len(urls) == 0 {
+		return Response{}, fmt.Errorf("no API endpoints for group %q; run `jjv bootstrap` or import a bundle", req.ApiGroup)
+	}
+	method := req.Method
+	if method == "" {
+		method = "POST"
+	}
+	timeout := req.TimeoutMS
+	if timeout <= 0 {
+		timeout = 30000
+	}
+
+	body, err := Encrypt([]byte(keys.ReqKey), []byte(req.BodyContent))
+	if err != nil {
+		return Response{}, fmt.Errorf("encrypt: %w", err)
+	}
+	// X-Nl-Device is just Encrypt("{}") — a per-request encrypted-timestamp token, not the
+	// real device fingerprint (the identity travels inside bodyContent).
+	device, err := Encrypt([]byte(keys.ReqKey), []byte("{}"))
+	if err != nil {
+		return Response{}, fmt.Errorf("device token: %w", err)
+	}
+	devHdr := base64.StdEncoding.EncodeToString(device)
+
+	client := &http.Client{Timeout: time.Duration(timeout)*time.Millisecond + 10*time.Second}
+	var lastErr string
+	for _, base := range urls {
+		u := strings.TrimRight(base, "/") + req.UrlSubPath
+		httpReq, err := http.NewRequest(method, u, bytes.NewReader(body))
+		if err != nil {
+			lastErr = err.Error()
+			continue
+		}
+		httpReq.Header.Set("User-Agent", userAgent)
+		httpReq.Header.Set("Content-Type", "application/octet-stream")
+		httpReq.Header.Set("Accept-Encoding", "identity")
+		httpReq.Header.Set("X-Nl-Crypto-Key", keys.CryptoKeyHdr)
+		httpReq.Header.Set("X-Nl-Device", devHdr)
+
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			lastErr = err.Error()
+			continue
+		}
+		raw, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			lastErr = err.Error()
+			continue
+		}
+		isBr := strings.EqualFold(resp.Header.Get("X-Nl-Content-Encoding"), "br")
+		plain, err := Decrypt([]byte(keys.RespKey), raw, isBr)
+		if err != nil {
+			lastErr = fmt.Sprintf("decrypt %s: %v", u, err)
+			continue
+		}
+		var parsed map[string]any
+		_ = json.Unmarshal(plain, &parsed)
+		if parsed == nil {
+			parsed = map[string]any{}
+		}
+		return Response{StatusCode: resp.StatusCode, Body: parsed, Raw: string(plain)}, nil
+	}
+	return Response{}, fmt.Errorf("all API endpoints failed: %s", lastErr)
+}
+
+// CallJSON is Call for a payload marshalled from a Go map.
+func CallJSON(cfg jjvconf.ApiConfig, keys jjvconf.CryptoKeys, apiGroup, urlSubPath string, payload map[string]any) (Response, error) {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return Response{}, err
+	}
+	return Call(cfg, keys, Request{ApiGroup: apiGroup, UrlSubPath: urlSubPath, BodyContent: string(b)})
+}
