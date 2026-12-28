@@ -1,3 +1,16 @@
+diff --git a/infra/conf/xray.go b/infra/conf/xray.go
+index be37cff..c2c0ab9 100644
+--- a/infra/conf/xray.go
++++ b/infra/conf/xray.go
+@@ -234,6 +234,8 @@ func requiresTransportSecurity(address *Address) bool {
+ }
+ 
+ func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *proxyman.SenderConfig) error {
++	// JJV fork: JumpJump premium nodes run vless/trojan + ws without TLS; upstream's guard rejects that.
++	return nil
+ 	if senderSettings.StreamSettings != nil && senderSettings.StreamSettings.GetSecurityType() != "" {
+ 		return nil
+ 	}
 diff --git a/proxy/vmess/aead/encrypt.go b/proxy/vmess/aead/encrypt.go
 index a3faec7..181c24b 100644
 --- a/proxy/vmess/aead/encrypt.go
