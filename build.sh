@@ -16,6 +16,10 @@ mkdir -p "$here/bin"
 GOBIN="$here/bin" go install -trimpath -ldflags "-s -w" github.com/xtls/xray-core/main@v1.260327.0
 mv -f "$here/bin/main" "$here/bin/xray"
 
+# 2. Pure-Go control plane (signed API): login / data / getNodesV2, no proprietary core.
+echo "building jjv-api (pure-Go control plane)..."
+(cd "$here/apicore" && go build -trimpath -ldflags "-s -w" -o "$here/bin/jjv-api" .)
+
 if [ "$os" = "Darwin" ]; then
     echo "building jjv-core (macOS ObjC host)..."
     arch=$(uname -m)

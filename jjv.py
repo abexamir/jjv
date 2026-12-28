@@ -58,7 +58,9 @@ NATIVE = CONF / "native"
 APICONF = CONF / "apiconfig.json"   # ApiServiceUpdateConfig argument (API endpoints + deviceId)
 DEVICE = CONF / "device.json"       # persisted device identity block
 SESSION = CONF / "session.json"     # {authorization, token, username, accountRole, ...}
+CRYPTO = CONF / "crypto.json"       # signed-API keys {req_key, resp_key, crypto_key_hdr}; LOCAL only
 COREGW = SHARE / ("jjv-core.exe" if WIN else "jjv-core")
+APIGW = SHARE / "bin" / ("jjv-api.exe" if WIN else "jjv-api")  # pure-Go signed-API client (no core)
 CORE_ASSETS = SHARE / "assets"
 CORE_PID, CORE_LOG, CORE_JOB = STATE / "core.pid", STATE / "core.log", STATE / "core.job.json"
 CORE_PORT = 15490  # where the masked core's SOCKS listens; stock xray chains into it
@@ -340,12 +342,37 @@ def device_payload(**extra):
     return p
 
 
+def crypto_env():
+    """Environment for the pure-Go jjv-api client: the signed-API keys. Loaded from the
+    local config (~/.config/jjv/crypto.json); JJV_* env vars take precedence. Returns
+    None when the keys are unavailable, so api_call falls back to the proprietary core."""
+    req = os.environ.get("JJV_REQ_KEY")
+    resp = os.environ.get("JJV_RESP_KEY")
+    hdr = os.environ.get("JJV_CRYPTO_KEY_HDR")
+    if not (req and resp and hdr) and CRYPTO.exists():
+        try:
+            c = json.loads(CRYPTO.read_text())
+            req = req or c.get("req_key")
+            resp = resp or c.get("resp_key")
+            hdr = hdr or c.get("crypto_key_hdr")
+        except Exception:
+            pass
+    if not (req and resp and hdr):
+        return None
+    e = dict(os.environ)
+    e["JJV_REQ_KEY"], e["JJV_RESP_KEY"], e["JJV_CRYPTO_KEY_HDR"] = req, resp, hdr
+    return e
+
+
 def api_call(api_group, subpath, payload, timeout=30000):
-    """Run one signed API call through jjv-core and return the decoded body dict."""
+    """Run one signed API call and return the decoded body dict.
+
+    Prefers the pure-Go jjv-api client (cross-platform, no proprietary core; keys from
+    ~/.config/jjv/crypto.json). Falls back to the Windows core daemon or the macOS
+    jjv-core host when jjv-api is not set up.
+    """
     if not APICONF.exists():
         die("no API config; run `jjv bootstrap`")
-    if not COREGW.exists():
-        die(f"jjv-core is missing at {COREGW}")
     d = device()
     env = {"apiGroup": api_group, "urlSubPath": subpath, "method": "POST",
            "timeout": timeout, "headers": {},
@@ -353,6 +380,28 @@ def api_call(api_group, subpath, payload, timeout=30000):
     for f in ENVELOPE_FIELDS:
         if f in d:
             env[f] = d[f]
+
+    cenv = crypto_env() if APIGW.exists() else None
+    if cenv:  # pure-Go signed-API client: one-shot <apiconfig> <req>, same response shape
+        req = STATE / "api.req.json"
+        write_private(req, env)
+        last = ""
+        try:
+            for attempt in range(3):  # the API hosts rotate; a single call can hit a dead one
+                r = subprocess.run([str(APIGW), str(APICONF), str(req)],
+                                   capture_output=True, text=True, timeout=60, env=cenv)
+                if r.returncode == 0 and r.stdout.strip():
+                    try:
+                        return json.loads(json.loads(r.stdout)["response"]["bodyContent"])
+                    except Exception:
+                        last = "unparseable response"
+                else:
+                    last = (r.stderr or "no output").strip()[-300:]
+                time.sleep(1)
+        finally:
+            req.unlink(missing_ok=True)
+        die(f"API call to {subpath} failed after retries: {last}")
+
     if DAEMON:  # Windows core daemon: one HTTP call; same envelope, same response shape
         ensure_daemon()
         for attempt in range(3):
@@ -368,11 +417,15 @@ def api_call(api_group, subpath, payload, timeout=30000):
                 continue
             return json.loads(data["response"]["bodyContent"])
         die(f"API call to {subpath} failed after retries: {last}")
+
+    if not COREGW.exists():
+        die("no control-plane backend: build jjv-api (apicore/) and set "
+            f"~/.config/jjv/crypto.json, or install jjv-core at {COREGW}")
     req = STATE / "api.req.json"
     write_private(req, env)
     last = ""
     try:
-        for attempt in range(3):  # the API hosts rotate; a single call can hit a dead one
+        for attempt in range(3):
             r = subprocess.run([str(COREGW), "api", str(APICONF), str(req)],
                                capture_output=True, text=True, timeout=60, env=core_env())
             if r.returncode == 0 and r.stdout.strip():
