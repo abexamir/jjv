@@ -37,7 +37,7 @@ keys (`crypto.json` with `req_key`, `resp_key`, `crypto_key_hdr`).
 
 ```sh
 jjv servers germany       # list servers, optionally filtered
-jjv connect frankfurt     # connect by name or code
+jjv connect strasbourg    # connect by name or code
 jjv connect               # refetch the current server, e.g. when it has expired
 jjv up / down / restart / status
 jjv test                  # compare your IP with and without the proxy
