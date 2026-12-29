@@ -94,12 +94,20 @@ and object args (`objc_storeStrong`).
 
 ## App-independent API — PROVEN recipe
 
-`jjv` logs in and fetches servers by driving the core's own API client — the app UI is
-never launched. (The app *binary* is still needed; only its core speaks finalmask.)
+The control plane (login / data / getNodesV2) is served by **`jjv-api`**, a pure-Go client
+(`apicore/`, built to `bin/jjv-api`) that reimplements the app's signed-API body crypto
+directly — no proprietary core and no app binary required. `jjv.py:api_call()` prefers it
+whenever `bin/jjv-api` and the local key file are present; the core-driven paths below
+(`jjv-core` on macOS, the `xvpnsdk.exe` daemon on Windows) remain as fallbacks and as the
+reference for the API envelope.
 
-Do **not** reimplement the API crypto in Python: the body is brotli+AES, the AES key
-rides in `X-Nl-Crypto-Key`, requests are signed, and the server version-gates
-(`43004`). The core does all of that internally.
+The body crypto is **solved** (reverse-engineered and verified byte-for-byte): a request body
+is `IV(16) ‖ AES-256-CBC( PKCS7( BE64(unix_seconds) ‖ payload ) )`; request and response use
+**different** fixed 32-byte keys; large responses are brotli-compressed and flagged with
+`X-Nl-Content-Encoding: br`; `X-Nl-Crypto-Key` is a constant protocol tag and `X-Nl-Device`
+is just `Encrypt("{}")`. The keys are proprietary app secrets — they live in
+`~/.config/jjv/crypto.json` (mode 0600, **never** in this repo) and are fed to `jjv-api` via
+the `JJV_REQ_KEY` / `JJV_RESP_KEY` / `JJV_CRYPTO_KEY_HDR` environment variables.
 
 ### Entrypoints (on the dlopen'd core)
 

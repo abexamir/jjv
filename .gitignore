@@ -13,6 +13,7 @@ config.json
 device.json
 session.json
 apiconfig.json
+crypto.json
 nodes/
 native/
 __pycache__/
