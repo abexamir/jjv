@@ -110,7 +110,7 @@ usage:
   jjv geo                                    download or update geoip:/geosite: rule data
   jjv autostart on|off                       start the proxy at login
   jjv env                                    print proxy variables: eval "$(jjv env)"
-  jjv bootstrap                              capture device id + API endpoints from the macOS app
+  jjv bootstrap                              set up device identity + API endpoints (from the app, or self-generated)
   jjv version                                show the version
 `)
 }
