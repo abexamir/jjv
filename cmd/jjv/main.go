@@ -5,10 +5,14 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -49,6 +53,20 @@ func main() {
 		err = cmdUse(args)
 	case "nodes":
 		err = cmdNodes(args)
+	case "rule":
+		err = cmdRule(args)
+	case "bundle":
+		err = cmdBundle(args)
+	case "geo":
+		err = cmdGeo(args)
+	case "bootstrap":
+		err = cmdBootstrap(args)
+	case "autostart":
+		err = cmdAutostart(args)
+	case "env":
+		err = cmdEnv(args)
+	case "version", "--version":
+		fmt.Println("jjv", versionString())
 	case "__serve": // hidden: the in-process tunnel daemon
 		err = cmdServe(args)
 	case "help", "-h", "--help":
@@ -72,14 +90,28 @@ usage:
   jjv whoami                                 show the logged-in account
   jjv logout                                 forget the session
   jjv servers [FILTER]                       list available server groups
-  jjv connect CODE                           fetch a server and make it the selected node
-  jjv up [--port N] [--listen ADDR]          start the SOCKS5 proxy (daemon)
+  jjv connect [SERVER] [--port N] [--listen ADDR]
+                                             fetch a server by code or name and start the proxy
+                                             on it; without SERVER, refetch the current one
+  jjv up [--port N] [--listen ADDR]          start the proxy (SOCKS5 and HTTP, one port)
   jjv down                                   stop the proxy
-  jjv restart                                restart the proxy
+  jjv restart [--port N] [--listen ADDR]     restart the proxy
   jjv status                                 show proxy + account state
   jjv test                                   compare egress with and without the proxy
   jjv use NODE                               select a saved node
   jjv nodes                                  list saved nodes
+  jjv rule list                              show split-routing rules (first match wins)
+  jjv rule proxy|direct|block TARGET...      add rules: example.com, 10.0.0.0/8, geosite:netflix,
+                                             geoip:ir, full:, keyword:, regexp:
+  jjv rule rm TARGET... | clear              remove rules
+  jjv rule default proxy|direct              where everything else goes
+  jjv bundle export FILE [--tunnel-only]     pack device, session and nodes into one file
+  jjv bundle import FILE                     install a bundle on this machine
+  jjv geo                                    download or update geoip:/geosite: rule data
+  jjv autostart on|off                       start the proxy at login
+  jjv env                                    print proxy variables: eval "$(jjv env)"
+  jjv bootstrap                              capture device id + API endpoints from the macOS app
+  jjv version                                show the version
 `)
 }
 
@@ -87,7 +119,7 @@ usage:
 func loadAPI() (jjvconf.ApiConfig, jjvconf.CryptoKeys, error) {
 	cfg, err := jjvconf.LoadApiConf()
 	if err != nil {
-		return cfg, jjvconf.CryptoKeys{}, fmt.Errorf("no API config; run `jjv bootstrap` or import a bundle: %w", err)
+		return cfg, jjvconf.CryptoKeys{}, fmt.Errorf("no API config; import a setup with `jjv bundle import`: %w", err)
 	}
 	keys, err := jjvconf.LoadCrypto()
 	if err != nil {
@@ -175,10 +207,15 @@ func cmdServers(args []string) error {
 }
 
 func cmdConnect(args []string) error {
-	if len(args) < 1 {
-		return fmt.Errorf("usage: jjv connect <code>")
+	pos, port, listen := proxyFlags("connect", args)
+	query := strings.Join(pos, " ")
+	s, err := loadSettings(port, listen)
+	if err != nil {
+		return err
 	}
-	code := args[0]
+	if query == "" && s.Node == "" {
+		return fmt.Errorf("usage: jjv connect <server>; see `jjv servers`")
+	}
 	cfg, keys, err := loadAPI()
 	if err != nil {
 		return err
@@ -187,16 +224,9 @@ func cmdConnect(args []string) error {
 	if err != nil {
 		return err
 	}
-	var group jjvapi.Group
-	found := false
-	for _, g := range refresh.Groups {
-		if g.Code == code {
-			group, found = g, true
-			break
-		}
-	}
-	if !found {
-		return fmt.Errorf("no server '%s'; see `jjv servers`", code)
+	group, err := findGroup(refresh.Groups, query, s.Node)
+	if err != nil {
+		return err
 	}
 	nodes, err := jjvapi.GetNodes(cfg, keys, refresh.Authorization, refresh.Geo, refresh.AppCfg, group.Param)
 	if err != nil {
@@ -204,19 +234,19 @@ func cmdConnect(args []string) error {
 	}
 	name := group.Name
 	if name == "" {
-		name = code
+		name = group.Code
 	}
-	key := jjvconf.Slug(name + "-" + group.Code)
+	key := nodeKey(group)
 
 	var outbound map[string]any
 	for _, n := range nodes {
-		if o, ok := jjvapi.ExtractPortableOutbound(n); ok {
+		if o, ok := jjvapi.ExtractOutbound(n); ok {
 			outbound = o
 			break
 		}
 	}
 	if outbound == nil {
-		return fmt.Errorf("the group served no xray node (sing-box only); that needs the masked core")
+		return fmt.Errorf("the group served no xray node (sing-box only); only the official app can use it")
 	}
 	outbound["tag"] = "proxy"
 	delete(outbound, "mux")
@@ -226,49 +256,138 @@ func cmdConnect(args []string) error {
 	if err := jjvconf.SaveNode(node); err != nil {
 		return err
 	}
-	s := jjvconf.LoadSettings()
 	s.Node = key
-	if err := jjvconf.SaveSettings(s); err != nil {
-		return err
-	}
-	fmt.Printf("fetched: %s (%s) [portable]\n", name, group.Country)
+	fmt.Printf("fetched: %s (%s)\n", name, group.Country)
+	return startNode(s)
+}
 
-	if isRunning() {
-		return cmdRestart(nil)
+// nodeKey is the name a group's node is saved under.
+func nodeKey(g jjvapi.Group) string {
+	name := g.Name
+	if name == "" {
+		name = g.Code
 	}
-	return upNode(s)
+	return jjvconf.Slug(name + "-" + g.Code)
+}
+
+// findGroup resolves query to one server: an exact code, else the only one whose name,
+// country or code contains it. An empty query means the server behind the saved node current.
+func findGroup(groups []jjvapi.Group, query, current string) (jjvapi.Group, error) {
+	var hits []jjvapi.Group
+	for _, g := range groups {
+		if query == "" {
+			if nodeKey(g) == current {
+				return g, nil
+			}
+			continue
+		}
+		if g.Code == query {
+			return g, nil
+		}
+		if strings.Contains(strings.ToLower(g.Name+" "+g.Country+" "+g.Code), strings.ToLower(query)) {
+			hits = append(hits, g)
+		}
+	}
+	switch {
+	case query == "":
+		return jjvapi.Group{}, fmt.Errorf("the current server '%s' is no longer offered; see `jjv servers`", current)
+	case len(hits) == 0:
+		return jjvapi.Group{}, fmt.Errorf("no server matches '%s'; see `jjv servers`", query)
+	case len(hits) > 1:
+		var b strings.Builder
+		for _, g := range hits[:min(len(hits), 15)] {
+			fmt.Fprintf(&b, "\n  %-16s %s (%s)", g.Code, g.Name, g.Country)
+		}
+		return jjvapi.Group{}, fmt.Errorf("%d servers match '%s'; pick one by code:%s", len(hits), query, b.String())
+	}
+	return hits[0], nil
 }
 
 func cmdUp(args []string) error {
-	if isRunning() {
+	pos, port, listen := proxyFlags("up", args)
+	if len(pos) != 0 {
+		return fmt.Errorf("usage: jjv up [--port N] [--listen ADDR]")
+	}
+	if runningPid() > 0 {
 		return fmt.Errorf("already running; use `jjv restart`")
 	}
-	fs := flag.NewFlagSet("up", flag.ExitOnError)
-	port := fs.Int("port", 0, "SOCKS port")
-	listen := fs.String("listen", "", "listen address")
-	_ = fs.Parse(args)
-	s := jjvconf.LoadSettings()
-	if *port != 0 {
-		s.Port = *port
-	}
-	if *listen != "" {
-		s.Listen = *listen
-	}
-	return upNode(s)
-}
-
-// upNode writes the run config, launches the detached tunnel daemon and waits for the port.
-func upNode(s jjvconf.Settings) error {
-	node, err := jjvconf.SelectedNode()
+	s, err := loadSettings(port, listen)
 	if err != nil {
 		return err
 	}
-	if dataplane.Listening(s.Listen, s.Port) {
-		return fmt.Errorf("port %d is already in use; pick another with --port", s.Port)
+	return startNode(s)
+}
+
+// proxyFlags parses --port/-p and --listen, which may come before or after positionals.
+func proxyFlags(name string, args []string) (pos []string, port int, listen string) {
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
+	fs.IntVar(&port, "port", 0, "SOCKS port (remembered; default 1080)")
+	fs.IntVar(&port, "p", 0, "shorthand for --port")
+	fs.StringVar(&listen, "listen", "", "listen address (remembered; default 127.0.0.1)")
+	return parseMixed(fs, args), port, listen
+}
+
+// parseMixed parses flags that may be interleaved with positionals, which it returns.
+func parseMixed(fs *flag.FlagSet, args []string) (pos []string) {
+	for {
+		_ = fs.Parse(args)
+		if fs.NArg() == 0 {
+			return pos
+		}
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+}
+
+// loadSettings loads the saved settings with any command-line overrides applied.
+func loadSettings(port int, listen string) (jjvconf.Settings, error) {
+	s, err := jjvconf.LoadSettings()
+	if err != nil {
+		return s, err
+	}
+	if port != 0 {
+		s.Port = port
+	}
+	if listen != "" {
+		s.Listen = listen
+	}
+	if s.Port < 1 || s.Port > 65535 {
+		return s, fmt.Errorf("invalid port %d", s.Port)
+	}
+	return s, nil
+}
+
+// startNode runs the node selected in s, replacing any running tunnel. Everything that can
+// be checked is checked before the old tunnel is stopped, so a bad config leaves it up.
+func startNode(s jjvconf.Settings) error {
+	if s.Node == "" {
+		return jjvconf.ErrNoNode
+	}
+	node, err := jjvconf.LoadNode(s.Node)
+	if err != nil {
+		return err
 	}
 	conf, err := dataplane.BuildConfig(node, s)
 	if err != nil {
 		return err
+	}
+	if err := dataplane.Validate(conf); err != nil {
+		return err
+	}
+	if runningPid() > 0 {
+		old, err := jjvconf.LoadSettings()
+		if err != nil {
+			return err
+		}
+		if s.Port != old.Port && dataplane.Listening(s.Listen, s.Port) {
+			return portInUse(s.Port)
+		}
+		if err := cmdDown(nil); err != nil {
+			return err
+		}
+	}
+	if dataplane.Listening(s.Listen, s.Port) {
+		return portInUse(s.Port)
 	}
 	if err := jjvconf.SaveSettings(s); err != nil {
 		return err
@@ -276,59 +395,90 @@ func upNode(s jjvconf.Settings) error {
 	if err := jjvconf.WritePrivate(jjvconf.RunConfFile, conf); err != nil {
 		return err
 	}
-	if err := launchDaemon(); err != nil {
-		return err
-	}
-	for i := 0; i < 50; i++ {
-		if dataplane.Listening(s.Listen, s.Port) {
-			fmt.Printf("up: %s on socks5h://%s:%d\n", node.Name, s.Listen, s.Port)
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return fmt.Errorf("tunnel did not open the port; see %s", jjvconf.LogFile)
-}
-
-func launchDaemon() error {
-	exe, err := os.Executable()
+	cmd, err := launchDaemon()
 	if err != nil {
 		return err
+	}
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	for i := 0; i < 100; i++ {
+		select {
+		case <-exited:
+			return fmt.Errorf("the tunnel exited at startup:\n%s", logTail())
+		case <-time.After(100 * time.Millisecond):
+		}
+		if dataplane.Listening(s.Listen, s.Port) {
+			if ip := net.ParseIP(s.Listen); s.Listen != "localhost" && (ip == nil || !ip.IsLoopback()) {
+				fmt.Fprintln(os.Stderr, "warning: this proxy has no password and is reachable from your network")
+			}
+			fmt.Printf("up: %s on socks5h://%s\n", node.Name, hostPort(s.Listen, s.Port))
+			return nil
+		}
+	}
+	terminate(cmd.Process.Pid)
+	return fmt.Errorf("the tunnel did not open its port; see %s", jjvconf.LogFile)
+}
+
+func portInUse(port int) error {
+	return fmt.Errorf("port %d is already in use; pick another with --port", port)
+}
+
+func hostPort(host string, port int) string {
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// logTail returns the end of the tunnel log.
+func logTail() string {
+	b, err := os.ReadFile(jjvconf.LogFile)
+	if err != nil {
+		return err.Error()
+	}
+	if len(b) > 600 {
+		b = b[len(b)-600:]
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func launchDaemon() (*exec.Cmd, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
 	}
 	logF, err := os.OpenFile(jjvconf.LogFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer logF.Close()
 	cmd := exec.Command(exe, "__serve", "--config", jjvconf.RunConfFile)
 	cmd.Stdout = logF
 	cmd.Stderr = logF
 	detach(cmd)
-	return cmd.Start()
+	return cmd, cmd.Start()
 }
 
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("__serve", flag.ExitOnError)
 	config := fs.String("config", jjvconf.RunConfFile, "")
 	_ = fs.Parse(args)
-	_ = os.WriteFile(jjvconf.PIDFile, []byte(fmt.Sprint(os.Getpid())), 0o600)
+	if err := os.WriteFile(jjvconf.PIDFile, []byte(fmt.Sprint(os.Getpid())), 0o600); err != nil {
+		return err
+	}
 	defer os.Remove(jjvconf.PIDFile)
 	return dataplane.RunConfig(*config)
 }
 
 func cmdDown(_ []string) error {
-	pid := readPid()
-	if pid <= 0 && !isRunning() {
+	pid := runningPid()
+	if pid <= 0 {
 		fmt.Println("not running")
 		return nil
 	}
-	if pid > 0 {
-		terminate(pid)
-		for i := 0; i < 50; i++ {
-			if !processAlive(pid) {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
+	terminate(pid)
+	for i := 0; runningPid() == pid; i++ {
+		if i == 50 {
+			return fmt.Errorf("the tunnel (pid %d) did not stop", pid)
 		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	_ = os.Remove(jjvconf.PIDFile)
 	_ = os.Remove(jjvconf.RunConfFile)
@@ -336,48 +486,54 @@ func cmdDown(_ []string) error {
 	return nil
 }
 
-func cmdRestart(_ []string) error {
-	_ = cmdDown(nil)
-	return cmdUp(nil)
+func cmdRestart(args []string) error {
+	pos, port, listen := proxyFlags("restart", args)
+	if len(pos) != 0 {
+		return fmt.Errorf("usage: jjv restart [--port N] [--listen ADDR]")
+	}
+	s, err := loadSettings(port, listen)
+	if err != nil {
+		return err
+	}
+	return startNode(s)
 }
 
 func cmdStatus(_ []string) error {
-	s := jjvconf.LoadSettings()
-	pid := readPid()
-	up := pid > 0 && processAlive(pid) && dataplane.Listening(s.Listen, s.Port)
+	s, err := jjvconf.LoadSettings()
+	if err != nil {
+		return err
+	}
 	state := "down"
-	if up {
+	if pid := runningPid(); pid > 0 {
 		state = fmt.Sprintf("up (pid %d)", pid)
+		if !dataplane.Listening(s.Listen, s.Port) {
+			state = fmt.Sprintf("not answering (pid %d); see %s", pid, jjvconf.LogFile)
+		}
 	}
 	fmt.Printf("state:   %s\n", state)
 	fmt.Printf("node:    %s\n", orDash(s.Node))
-	fmt.Printf("socks5:  %s:%d\n", s.Listen, s.Port)
+	fmt.Printf("socks5:  %s\n", hostPort(s.Listen, s.Port))
 	fmt.Printf("routing: %d rule(s), everything else %s\n", len(s.Rules), s.Default)
-	if jjvconf.HasSession() {
-		if sess, err := jjvconf.LoadSession(); err == nil {
-			fmt.Printf("account: %s (%s)\n", sess.Username, sess.ServiceName)
-		}
+	if sess, err := jjvconf.LoadSession(); err == nil {
+		fmt.Printf("account: %s (%s)\n", sess.Username, sess.ServiceName)
 	}
 	return nil
 }
 
 func cmdTest(_ []string) error {
-	if !isRunning() {
+	if runningPid() <= 0 {
 		return fmt.Errorf("not running; start it with `jjv up`")
 	}
-	s := jjvconf.LoadSettings()
-	host := s.Listen
-	if host == "0.0.0.0" {
-		host = "127.0.0.1"
-	} else if host == "::" {
-		host = "[::1]"
+	s, err := jjvconf.LoadSettings()
+	if err != nil {
+		return err
 	}
 	direct, _ := trace("")
-	viaProxy, ok := trace(fmt.Sprintf("socks5h://%s:%d", host, s.Port))
+	viaProxy, ok := trace("socks5h://" + hostPort(dataplane.DialHost(s.Listen), s.Port))
 	fmt.Printf("without proxy: %s\n", direct)
 	fmt.Printf("through proxy: %s\n", viaProxy)
 	if !ok {
-		return fmt.Errorf("proxy test failed")
+		return fmt.Errorf("proxy test failed; the server may have expired, refetch it with `jjv connect`")
 	}
 	return nil
 }
@@ -386,13 +542,23 @@ func cmdUse(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: jjv use <node>")
 	}
-	name := args[0]
-	if _, err := jjvconf.LoadNode(name); err != nil {
-		return fmt.Errorf("no saved node '%s'; see `jjv nodes`", name)
+	node, err := jjvconf.LoadNode(args[0])
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("no saved node '%s'; see `jjv nodes`", args[0])
 	}
-	s := jjvconf.LoadSettings()
-	s.Node = name
-	return jjvconf.SaveSettings(s)
+	if err != nil {
+		return err
+	}
+	s, err := jjvconf.LoadSettings()
+	if err != nil {
+		return err
+	}
+	s.Node = node.Name
+	if err := jjvconf.SaveSettings(s); err != nil {
+		return err
+	}
+	fmt.Printf("selected: %s%s\n", s.Node, restartHint())
+	return nil
 }
 
 func cmdNodes(_ []string) error {
@@ -401,7 +567,11 @@ func cmdNodes(_ []string) error {
 		fmt.Println("(no saved nodes)")
 		return nil
 	}
-	sel := jjvconf.LoadSettings().Node
+	s, err := jjvconf.LoadSettings()
+	if err != nil {
+		return err
+	}
+	sel := s.Node
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -429,13 +599,48 @@ func readPid() int {
 	return pid
 }
 
-func isRunning() bool {
-	pid := readPid()
-	if pid > 0 && processAlive(pid) {
-		s := jjvconf.LoadSettings()
-		return dataplane.Listening(s.Listen, s.Port)
+// runningPid returns the tunnel daemon's pid, or 0. The pid must still belong to a process
+// running our config, so a pid the OS has reused is never reported or signalled.
+func runningPid() int {
+	if pid := readPid(); pid > 0 && isDaemon(pid) {
+		return pid
 	}
-	return false
+	return 0
+}
+
+func restartHint() string {
+	if runningPid() > 0 {
+		return "; run `jjv restart` to apply"
+	}
+	return ""
+}
+
+// version is set by release builds.
+var version string
+
+func versionString() string {
+	if version != "" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			if s.Key == "vcs.revision" {
+				return "dev-" + s.Value[:min(len(s.Value), 7)]
+			}
+		}
+	}
+	return "dev"
+}
+
+// cmdEnv prints shell exports for tools that honour proxy variables.
+func cmdEnv(_ []string) error {
+	s, err := jjvconf.LoadSettings()
+	if err != nil {
+		return err
+	}
+	addr := hostPort(dataplane.DialHost(s.Listen), s.Port)
+	fmt.Printf("export http_proxy=http://%[1]s https_proxy=http://%[1]s all_proxy=socks5h://%[1]s no_proxy=localhost,127.0.0.1,::1\n", addr)
+	return nil
 }
 
 func orQ(s string) string {

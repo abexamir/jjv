@@ -112,7 +112,10 @@ func Login(cfg jjvconf.ApiConfig, keys jjvconf.CryptoKeys, username, password st
 		return out, fmt.Errorf("login failed (%s: %s)", resp.ErrCode(), resp.ErrMsg())
 	}
 	uc := jmap(jmap(resp.Body["data"])["userConfig"])
-	out.Session = sessionFromUserConfig(uc, jstr(uc["username"]))
+	if jstr(uc["authorization"]) == "" {
+		return out, fmt.Errorf("login returned no authorization")
+	}
+	out.Session = sessionFromUserConfig(uc, username)
 	if err := jjvconf.SaveSession(out.Session); err != nil {
 		return out, err
 	}
@@ -168,8 +171,13 @@ func RefreshAuth(cfg jjvconf.ApiConfig, keys jjvconf.CryptoKeys) (Refresh, error
 	}
 	data := jmap(resp.Body["data"])
 	uc := jmap(data["userConfig"])
+	if jstr(uc["authorization"]) == "" {
+		return out, fmt.Errorf("session refresh returned no authorization; run `jjv login`")
+	}
 	out.Session = sessionFromUserConfig(uc, sess.Username)
-	_ = jjvconf.SaveSession(out.Session)
+	if err := jjvconf.SaveSession(out.Session); err != nil {
+		return out, err
+	}
 	out.Authorization = jstr(uc["authorization"])
 	out.Geo = jmap(data["userGeo"])
 	if out.Geo == nil {
@@ -201,15 +209,15 @@ func GetNodes(cfg jjvconf.ApiConfig, keys jjvconf.CryptoKeys, auth string, geo, 
 		fetch = 4
 	}
 	client := map[string]any{
-		"inboundsSocksPort":            jjvconf.CorePort,
-		"inboundsDirectSocksPort":      jjvconf.CorePort + 1,
-		"outboundsByedpiSocksPort":     jjvconf.CorePort + 2,
-		"outboundsDnsttPorts":          []any{},
-		"logLevel":                     "warning",
-		"platformOs":                   jjvconf.HostOS,
-		"routingCountryCode":           jstr(geo["countryCode"]),
-		"routingMode":                  "global",
-		"sniffingDomainsExcluded":      []any{},
+		"inboundsSocksPort":               jjvconf.CorePort,
+		"inboundsDirectSocksPort":         jjvconf.CorePort + 1,
+		"outboundsByedpiSocksPort":        jjvconf.CorePort + 2,
+		"outboundsDnsttPorts":             []any{},
+		"logLevel":                        "warning",
+		"platformOs":                      jjvconf.HostOS,
+		"routingCountryCode":              jstr(geo["countryCode"]),
+		"routingMode":                     "global",
+		"sniffingDomainsExcluded":         []any{},
 		"supportSniffOverrideDestination": true,
 	}
 	payload, err := jjvconf.DevicePayload(map[string]any{
@@ -255,11 +263,11 @@ func CoreConfig(node map[string]any) (map[string]any, error) {
 	return nil, fmt.Errorf("node has no coreConfig")
 }
 
-// ExtractPortableOutbound pulls the plain proxy outbound from a getNodesV2 xray node so it
-// runs on the open-source data plane (the embedded xray) with no masked core. It prefers an
+// ExtractOutbound pulls the plain proxy outbound from a getNodesV2 xray node so it
+// runs on the embedded xray. It prefers an
 // outbound whose tag is listed in XVPN_OUTBOUNDS_PROXY_TAGS, else the first proxy outbound.
 // Returns nil if the node isn't a plain xray proxy (e.g. a sing-box node).
-func ExtractPortableOutbound(node map[string]any) (map[string]any, bool) {
+func ExtractOutbound(node map[string]any) (map[string]any, bool) {
 	if jstr(node["coreType"]) != "xray" {
 		return nil, false
 	}

@@ -1,0 +1,79 @@
+name: build
+
+# Every push: test, then build all targets as workflow artifacts.
+# main also refreshes the rolling "latest" pre-release; a vX.Y.Z tag cuts a release.
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./cmd/... ./internal/...
+      - run: go test ./cmd/... ./internal/...
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build all targets
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/tags/*) version="$GITHUB_REF_NAME" ;;
+            *) version="dev-${GITHUB_SHA::7}" ;;
+          esac
+          mkdir dist
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            export GOOS="${t%/*}" GOARCH="${t#*/}" CGO_ENABLED=0
+            ext=""; [ "$GOOS" = windows ] && ext=.exe
+            go build -trimpath -ldflags "-s -w -X main.version=$version" \
+              -o "dist/jjv-$GOOS-$GOARCH$ext" ./cmd/jjv
+          done
+          cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jjv
+          path: dist
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: jjv
+          path: dist
+      - name: Refresh the rolling pre-release
+        if: github.ref == 'refs/heads/main'
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create latest --target "$GITHUB_SHA" --prerelease \
+            --title "jjv (latest, ${GITHUB_SHA::7})" --notes "Rolling build of main." dist/*
+      - name: Publish the tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "jjv $GITHUB_REF_NAME" --generate-notes dist/*

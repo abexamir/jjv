@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -57,15 +58,18 @@ func (r Response) ErrMsg() string {
 }
 
 // Call performs one signed API call through the pure-Go crypto path (no proprietary core).
-// It tries each URL in the endpoint group in turn — the API hosts rotate, so a single call
-// can hit a dead one — and returns the first successfully decrypted response.
+// It tries each URL in the endpoint group in turn, then the fallback URLs — the API hosts
+// rotate, so a single call can hit a dead one — and returns the first response that decrypts
+// to a JSON object.
 func Call(cfg jjvconf.ApiConfig, keys jjvconf.CryptoKeys, req Request) (Response, error) {
-	urls := cfg.ApiGroupUrls[req.ApiGroup]
-	if len(urls) == 0 {
-		urls = cfg.FallbackApiGroupUrls[req.ApiGroup]
+	urls := append([]string{}, cfg.ApiGroupUrls[req.ApiGroup]...)
+	for _, u := range cfg.FallbackApiGroupUrls[req.ApiGroup] {
+		if !slices.Contains(urls, u) {
+			urls = append(urls, u)
+		}
 	}
 	if len(urls) == 0 {
-		return Response{}, fmt.Errorf("no API endpoints for group %q; run `jjv bootstrap` or import a bundle", req.ApiGroup)
+		return Response{}, fmt.Errorf("no API endpoints for group %q; import a setup with `jjv bundle import`", req.ApiGroup)
 	}
 	method := req.Method
 	if method == "" {
@@ -76,21 +80,21 @@ func Call(cfg jjvconf.ApiConfig, keys jjvconf.CryptoKeys, req Request) (Response
 		timeout = 30000
 	}
 
-	body, err := Encrypt([]byte(keys.ReqKey), []byte(req.BodyContent))
-	if err != nil {
-		return Response{}, fmt.Errorf("encrypt: %w", err)
-	}
-	// X-Nl-Device is just Encrypt("{}") — a per-request encrypted-timestamp token, not the
-	// real device fingerprint (the identity travels inside bodyContent).
-	device, err := Encrypt([]byte(keys.ReqKey), []byte("{}"))
-	if err != nil {
-		return Response{}, fmt.Errorf("device token: %w", err)
-	}
-	devHdr := base64.StdEncoding.EncodeToString(device)
-
 	client := &http.Client{Timeout: time.Duration(timeout)*time.Millisecond + 10*time.Second}
 	var lastErr string
 	for _, base := range urls {
+		// Encrypt per attempt: the server rejects a stale timestamp, and earlier dead hosts
+		// may have used up a full timeout each.
+		body, err := Encrypt([]byte(keys.ReqKey), []byte(req.BodyContent))
+		if err != nil {
+			return Response{}, fmt.Errorf("encrypt: %w", err)
+		}
+		// X-Nl-Device is just Encrypt("{}") — a per-request encrypted-timestamp token, not
+		// the real device fingerprint (the identity travels inside bodyContent).
+		device, err := Encrypt([]byte(keys.ReqKey), []byte("{}"))
+		if err != nil {
+			return Response{}, fmt.Errorf("device token: %w", err)
+		}
 		u := strings.TrimRight(base, "/") + req.UrlSubPath
 		httpReq, err := http.NewRequest(method, u, bytes.NewReader(body))
 		if err != nil {
@@ -101,7 +105,7 @@ func Call(cfg jjvconf.ApiConfig, keys jjvconf.CryptoKeys, req Request) (Response
 		httpReq.Header.Set("Content-Type", "application/octet-stream")
 		httpReq.Header.Set("Accept-Encoding", "identity")
 		httpReq.Header.Set("X-Nl-Crypto-Key", keys.CryptoKeyHdr)
-		httpReq.Header.Set("X-Nl-Device", devHdr)
+		httpReq.Header.Set("X-Nl-Device", base64.StdEncoding.EncodeToString(device))
 
 		resp, err := client.Do(httpReq)
 		if err != nil {
@@ -121,9 +125,9 @@ func Call(cfg jjvconf.ApiConfig, keys jjvconf.CryptoKeys, req Request) (Response
 			continue
 		}
 		var parsed map[string]any
-		_ = json.Unmarshal(plain, &parsed)
-		if parsed == nil {
-			parsed = map[string]any{}
+		if err := json.Unmarshal(plain, &parsed); err != nil || parsed == nil {
+			lastErr = fmt.Sprintf("%s: HTTP %d with an unreadable body", u, resp.StatusCode)
+			continue
 		}
 		return Response{StatusCode: resp.StatusCode, Body: parsed, Raw: string(plain)}, nil
 	}

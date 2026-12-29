@@ -1,13 +1,14 @@
 // Package jjvconf holds jjv's filesystem layout and the persisted state it reads and
 // writes: config (~/.config/jjv), state (~/.local/state/jjv) and data (~/.local/share/jjv)
 // directories, the device identity, the login session, the signed-API crypto keys, the API
-// endpoint config, routing settings and saved nodes. Layout matches the Python jjv so the
-// two are interchangeable; everything is overridable by environment for portability.
+// endpoint config, routing settings and saved nodes. Everything is overridable by
+// environment for portability.
 package jjvconf
 
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -89,25 +90,9 @@ var (
 	PIDFile     = join(StateDir, "xray.pid")
 	LogFile     = join(StateDir, "xray.log")
 
-	// XrayCoreBin is the patched open-source data plane. The single binary embeds it, so
-	// this is only a fallback for an external binary (JJV_XRAY_CORE_BIN or bin/xray-jjv).
-	XrayCoreBin = envBin("JJV_XRAY_CORE_BIN", "bin", xrayBin())
-	JjvCoreBin  = join(ShareDir, coreBin()) // proprietary masked-core host (fallback path)
-	AssetsDir   = assetsDir()
+	AssetsDir = assetsDir()
 )
 
-func xrayBin() string {
-	if Win {
-		return "xray-jjv.exe"
-	}
-	return "xray-jjv"
-}
-func coreBin() string {
-	if Win {
-		return "jjv-core.exe"
-	}
-	return "jjv-core"
-}
 func assetsDir() string {
 	if v := os.Getenv("JJV_ASSETS"); v != "" {
 		return v
@@ -115,14 +100,7 @@ func assetsDir() string {
 	return join(ShareDir, "assets")
 }
 
-func envBin(env string, chain ...string) string {
-	if v := os.Getenv(env); v != "" {
-		return v
-	}
-	return join(append([]string{ShareDir}, chain...)...)
-}
-
-// CorePort is where the masked core (or, in fallback mode, xray-jjv) serves its SOCKS.
+// CorePort is the local SOCKS port named in getNodesV2 requests; nothing listens on it.
 const CorePort = 15490
 
 // Platform/channel tags the server expects, per platform (overridable).
@@ -149,13 +127,8 @@ func envOr(env, def string) string {
 	return def
 }
 
-// ProxyProtocols are the outbound protocols the portable data plane can run.
+// ProxyProtocols are the outbound protocols the embedded xray can run.
 var ProxyProtocols = []string{"vless", "vmess", "trojan", "shadowsocks"}
-
-// EnvelopeFields are device-identity fields repeated at the API-envelope level for
-// header/signing purposes (see AGENTS.md "The CallApiConfig envelope").
-var EnvelopeFields = []string{"deviceId", "appVer", "channel", "lang", "platform",
-	"productId", "deviceModel", "deviceOs", "fingerprintRawDatas", "routerUserGeo"}
 
 // PayloadFields are the device-identity fields that go inside the request bodyContent.
 var PayloadFields = []string{"productId", "platform", "channel", "appVer", "lang",
@@ -184,16 +157,24 @@ func DefaultSettings() Settings {
 	return Settings{Listen: "127.0.0.1", Port: 1080, Default: "proxy", Rules: []Rule{}}
 }
 
-// LoadSettings reads config.json, falling back to defaults for absent keys.
-func LoadSettings() Settings {
+// LoadSettings reads config.json, falling back to defaults for absent keys. An unreadable
+// or malformed file is an error, so a later save never overwrites the user's rules.
+func LoadSettings() (Settings, error) {
 	s := DefaultSettings()
-	if b, err := os.ReadFile(SettingsFile); err == nil {
-		_ = json.Unmarshal(b, &s)
-		if s.Rules == nil {
-			s.Rules = []Rule{}
-		}
+	b, err := os.ReadFile(SettingsFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
 	}
-	return s
+	if err != nil {
+		return s, err
+	}
+	if err := json.Unmarshal(b, &s); err != nil {
+		return s, fmt.Errorf("%s is not valid: %w", SettingsFile, err)
+	}
+	if s.Rules == nil {
+		s.Rules = []Rule{}
+	}
+	return s, nil
 }
 
 // SaveSettings writes config.json atomically at 0600.
@@ -235,17 +216,6 @@ func DevicePayload(extra map[string]any) (map[string]any, error) {
 		p[k] = v
 	}
 	return p, nil
-}
-
-// ApplyEnvelope adds the ENVELOPE_FIELDS from the device identity to an API envelope.
-func ApplyEnvelope(env map[string]any) {
-	if d, err := LoadDevice(); err == nil {
-		for _, k := range EnvelopeFields {
-			if v, ok := d[k]; ok {
-				env[k] = v
-			}
-		}
-	}
 }
 
 // Session is the saved login result.
@@ -324,23 +294,26 @@ func LoadApiConf() (ApiConfig, error) {
 	return c, json.Unmarshal(b, &c)
 }
 
-// Node is a saved server node (nodes/<slug>.json). A portable node carries a plain proxy
-// "outbound"; a native/masked node carries Native:true + a "coreOutbound" SOCKS hop.
+// Node is a saved server node (nodes/<slug>.json). Native marks a node that only the
+// official app's core can run; this binary refuses it.
 type Node struct {
-	Name         string         `json:"name"`
-	Title        string         `json:"title"`
-	Country      string         `json:"country"`
-	Synced       int64          `json:"synced"`
-	Native       bool           `json:"native,omitempty"`
-	Outbound     map[string]any `json:"outbound,omitempty"`
-	CoreOutbound map[string]any `json:"coreOutbound,omitempty"`
+	Name     string         `json:"name"`
+	Title    string         `json:"title"`
+	Country  string         `json:"country"`
+	Synced   int64          `json:"synced"`
+	Native   bool           `json:"native,omitempty"`
+	Outbound map[string]any `json:"outbound,omitempty"`
 }
 
 // LoadNode reads a saved node by name (defaults to the selected node in settings).
 func LoadNode(name string) (Node, error) {
 	var n Node
 	if name == "" {
-		name = LoadSettings().Node
+		s, err := LoadSettings()
+		if err != nil {
+			return n, err
+		}
+		name = s.Node
 	}
 	if name == "" {
 		return n, ErrNoNode
@@ -405,5 +378,5 @@ var (
 	ErrMissingKeys = errors.New("signed-API keys not configured; set ~/.config/jjv/crypto.json " +
 		"(req_key/resp_key/crypto_key_hdr) or JJV_REQ_KEY/JJV_RESP_KEY/JJV_CRYPTO_KEY_HDR")
 	ErrNoNode   = errors.New("no node selected; run `jjv connect <code>`")
-	ErrNoDevice = errors.New("no device identity; run `jjv bootstrap` or import one (`jjv device import`)")
+	ErrNoDevice = errors.New("no device identity; import one with `jjv bundle import`")
 )
