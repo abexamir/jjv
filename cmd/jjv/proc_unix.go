@@ -3,9 +3,14 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
+
+	"github.com/abexamir/jjv/internal/jjvconf"
 )
 
 // detach starts the daemon in its own session so it outlives the launching CLI.
@@ -20,11 +25,17 @@ func terminate(pid int) {
 	}
 }
 
-// processAlive reports whether pid exists (signal 0 performs the check without signalling).
-func processAlive(pid int) bool {
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return false
+// isDaemon reports whether pid is a tunnel started with our run config.
+func isDaemon(pid int) bool {
+	var cmdline string
+	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil {
+		cmdline = string(b)
+	} else {
+		out, err := exec.Command("ps", "-ww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
+		if err != nil {
+			return false
+		}
+		cmdline = string(out)
 	}
-	return p.Signal(syscall.Signal(0)) == nil
+	return strings.Contains(cmdline, jjvconf.RunConfFile)
 }

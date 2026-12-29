@@ -1,23 +1,16 @@
-# Build outputs (regenerate with ./build.sh)
 /bin/
-/jjv-core
-*.o
+/dist/
 
-# Local geo data (symlinked from the installed app)
+# Geo data (`jjv geo`)
 /assets/
 
 # Never commit: account/device data lives under ~/.config/jjv, but guard anyway
-*.connopts.json
 *.env
 config.json
 device.json
 session.json
 apiconfig.json
 crypto.json
+setup.json
 nodes/
 native/
-__pycache__/
-*.pyc
-
-# xray-jjv build scratch (regenerate with xray/build.sh)
-/xray/.build/

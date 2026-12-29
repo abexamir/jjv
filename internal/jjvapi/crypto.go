@@ -1,7 +1,6 @@
 // Package jjvapi is the pure-Go signed-API control plane for JumpJump VPN: the request-body
-// crypto and the HTTP client that talks to the xapi/xrouter endpoints. It replaces the
-// proprietary jjv-core for login / data / getNodesV2, so the CLI runs with no official
-// client installed.
+// crypto and the HTTP client that talks to the xapi/xrouter endpoints. It needs no
+// official client installed.
 //
 // The body crypto is reverse-engineered and verified byte-for-byte (see AGENTS.md):
 //

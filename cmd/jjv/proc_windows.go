@@ -5,14 +5,16 @@ package main
 import (
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
-	processQueryLimitedInformation = 0x1000
-	stillActive                    = 259
-	detachedProcess                = 0x00000008
-	createNoWindow                 = 0x08000000
+	stillActive     = 259
+	detachedProcess = 0x00000008
+	createNoWindow  = 0x08000000
 )
 
 // detach starts the daemon without a console so it outlives the launching CLI.
@@ -27,13 +29,22 @@ func terminate(pid int) {
 	}
 }
 
-// processAlive reports whether pid exists, via a query-limited process handle.
-func processAlive(pid int) bool {
-	h, err := syscall.OpenProcess(processQueryLimitedInformation, false, uint32(pid))
-	if err != nil || h == 0 {
+// isDaemon reports whether pid is a live process running this executable.
+func isDaemon(pid int) bool {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
 		return false
 	}
-	defer syscall.CloseHandle(h)
+	defer windows.CloseHandle(h)
 	var code uint32
-	return syscall.GetExitCodeProcess(h, &code) == nil && code == stillActive
+	if windows.GetExitCodeProcess(h, &code) != nil || code != stillActive {
+		return false
+	}
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n := uint32(len(buf))
+	if windows.QueryFullProcessImageName(h, 0, &buf[0], &n) != nil {
+		return false
+	}
+	exe, err := os.Executable()
+	return err == nil && strings.EqualFold(windows.UTF16ToString(buf[:n]), exe)
 }

@@ -41,14 +41,3 @@ The omitted address (stock sends addrType+v1.mux.cool+port) is the ~32-byte size
 Presumed stock: vmess AES-128-GCM chunk stream (option 0x0d → chunk+masking+global-padding),
 keyed by requestBodyKey/IV; mux frames inside target the real destination. These are the fork's
 open-source deps (xray mux / sing-mux). To be confirmed during the build/connect test.
-
-## Native-Linux build plan
-Fork xray-core v26.9.9 and patch proxy/vmess (encoding/aead):
-1. authid emitted = raw uuid (not AES(time))
-2. AEAD header base key + KDF authid-param + AAD = raw uuid (not cmdKey)
-3. request command = 0x03 with no address when the outbound is mux
-Fetch node config/creds via the signed API (existing core, or reimplement xvpn-utils crypto later).
-Validate connect on a trusted Linux host using ephemeral node creds only (no account login).
-
-Decryptor that recovered this: vmdec/main.go (baseKey=uuid, authParam=uuid, AAD=uuid).
-Captures: mc.{1,2,3}.c2s.bin ; stock comparison: stock2.1.c2s.bin ; core success: core.1.* .

@@ -2,7 +2,7 @@
 // the front-proxy config (SOCKS inbound + split-routing rules + the node's proxy outbound)
 // and drives xray in-process via core.LoadConfig -> core.New -> Start/Close.
 //
-// The embedded core is Xray-core v26.9.9 with xray/vmess-jjv.patch applied (raw-UUID vmess
+// The embedded core is Xray-core v26.9.9 with third_party/vmess-jjv.patch applied (raw-UUID vmess
 // authid + AEAD key, non-TLS vless/trojan allowed), so the vendor's servers accept it — no
 // proprietary masked core needed.
 package dataplane
@@ -19,7 +19,9 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/core"
 	_ "github.com/xtls/xray-core/main/distro/all" // register all protocols/transports + JSON loader
 
@@ -38,21 +40,20 @@ var privateCIDRs = []string{
 
 var domainRe = regexp.MustCompile(`^[\w-]+(\.[\w-]+)*$`)
 
-// BuildConfig assembles the xray config for a saved node + routing settings, mirroring the
-// Python jjv's build(): SOCKS inbound with sniffing, the node's outbound tagged "proxy"
+// BuildConfig assembles the xray config for a saved node + routing settings: SOCKS inbound with sniffing, the node's outbound tagged "proxy"
 // (mux stripped — the vendor's h2mux stalls stock xray), plus direct/block outbounds and
 // the user's split rules with a private-range fallback to direct.
 func BuildConfig(node jjvconf.Node, s jjvconf.Settings) (map[string]any, error) {
-	src := node.Outbound
 	if node.Native {
-		src = node.CoreOutbound
+		return nil, fmt.Errorf("'%s' only runs in the official app; "+
+			"fetch another with `jjv connect <server>`", node.Name)
 	}
-	out, err := cloneMap(src)
+	out, err := cloneMap(node.Outbound)
 	if err != nil {
 		return nil, err
 	}
 	if out == nil {
-		return nil, errors.New("node has no outbound; run `jjv connect <code>` first")
+		return nil, errors.New("node has no outbound; run `jjv connect <server>` first")
 	}
 	out["tag"] = "proxy"
 	delete(out, "mux")
@@ -60,7 +61,7 @@ func BuildConfig(node jjvconf.Node, s jjvconf.Settings) (map[string]any, error) 
 	var rules []map[string]any
 	hasIP := false
 	for _, r := range s.Rules {
-		kind, m, err := ruleKind(r.Target)
+		kind, m, err := RuleKind(r.Target)
 		if err != nil {
 			return nil, err
 		}
@@ -104,10 +105,9 @@ func BuildConfig(node jjvconf.Node, s jjvconf.Settings) (map[string]any, error) 
 	return conf, nil
 }
 
-// ruleKind classifies a routing target as an xray "ip" or "domain" matcher (ports of the
-// Python jjv's rule_kind): geoip:/CIDR are ip; geosite:/full:/keyword:/regexp:/domain: and
+// RuleKind classifies a routing target as an xray "ip" or "domain" matcher : geoip:, CIDRs and bare IPs are ip; geosite:/full:/keyword:/regexp:/domain: and
 // bare domains are domain (bare domains get the explicit domain: prefix, lowercased).
-func ruleKind(target string) (string, string, error) {
+func RuleKind(target string) (string, string, error) {
 	if strings.HasPrefix(target, "geoip:") {
 		return "ip", target, nil
 	}
@@ -117,6 +117,9 @@ func ruleKind(target string) (string, string, error) {
 		}
 	}
 	if _, _, err := net.ParseCIDR(target); err == nil {
+		return "ip", target, nil
+	}
+	if net.ParseIP(target) != nil {
 		return "ip", target, nil
 	}
 	d := strings.TrimPrefix(target, "*.")
@@ -141,6 +144,42 @@ func cloneMap(m map[string]any) (map[string]any, error) {
 	return out, nil
 }
 
+type discardLog struct{}
+
+func (discardLog) Handle(log.Message) {}
+
+// Validate checks that the embedded core accepts conf, including any geo data its rules need.
+// It constructs the core, since matchers such as regexps compile only there; no port is
+// opened until Start.
+func Validate(conf map[string]any) error {
+	log.RegisterHandler(discardLog{}) // the daemon logs the same warnings to its own file
+	b, err := json.Marshal(conf)
+	if err != nil {
+		return err
+	}
+	c, err := loadConfig(b)
+	if err != nil {
+		return err
+	}
+	server, err := core.New(c)
+	if err != nil {
+		return err
+	}
+	return server.Close()
+}
+
+func loadConfig(b []byte) (*core.Config, error) {
+	// Geo data for user geoip:/geosite: rules, if the user has any on disk.
+	if os.Getenv("XRAY_LOCATION_ASSET") == "" && dirExists(jjvconf.AssetsDir) {
+		os.Setenv("XRAY_LOCATION_ASSET", jjvconf.AssetsDir)
+	}
+	c, err := core.LoadConfig("json", bytes.NewReader(b))
+	if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+	return c, nil
+}
+
 // RunConfig is the daemon body: load the xray config from a JSON file, start the embedded
 // core in-process, and block until SIGINT/SIGTERM, then shut it down cleanly. It never
 // returns until signalled.
@@ -149,13 +188,9 @@ func RunConfig(confPath string) error {
 	if err != nil {
 		return err
 	}
-	// Geo data for user geoip:/geosite: rules, if the user has any on disk.
-	if assets := jjvconf.AssetsDir; dirExists(assets) {
-		os.Setenv("XRAY_LOCATION_ASSET", assets)
-	}
-	c, err := core.LoadConfig("json", bytes.NewReader(b))
+	c, err := loadConfig(b)
 	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+		return err
 	}
 	server, err := core.New(c)
 	if err != nil {
@@ -171,9 +206,20 @@ func RunConfig(confPath string) error {
 	return nil
 }
 
-// Listening reports whether something is accepting TCP connections on host:port.
+// DialHost maps a listen address to one a local client can connect to.
+func DialHost(listen string) string {
+	switch listen {
+	case "0.0.0.0", "":
+		return "127.0.0.1"
+	case "::":
+		return "::1"
+	}
+	return listen
+}
+
+// Listening reports whether something is accepting TCP connections on listen address host.
 func Listening(host string, port int) bool {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, fmt.Sprint(port)), 800*1e6)
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(DialHost(host), fmt.Sprint(port)), 800*time.Millisecond)
 	if err != nil {
 		return false
 	}
