@@ -16,8 +16,15 @@ Log in, pick a server, and get a local proxy with your own split-routing rules.
 
 ## Install
 
-Download the binary for your system from the
-[latest release](https://github.com/abexamir/jjv/releases/latest):
+On macOS and Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/abexamir/jjv/main/install.sh | sh
+```
+
+It checks the download and installs to `~/.local/bin`. `PREFIX` changes the location.
+
+Or take a file from the [latest release](https://github.com/abexamir/jjv/releases/latest):
 
 | System | File |
 |---|---|
@@ -27,15 +34,12 @@ Download the binary for your system from the
 | Linux, ARM64 | `jjv-linux-arm64` |
 | Windows, x86-64 | `jjv-windows-amd64.exe` |
 
-On macOS and Linux, put it on your `PATH`:
+- Make it executable with `chmod +x`. On macOS, also clear the quarantine flag of a browser
+  download: `xattr -d com.apple.quarantine FILE`.
+- To check that a file was built by this repo: `gh attestation verify FILE -R abexamir/jjv`.
+- To build from a checkout with Go: `./build.sh`.
 
-```sh
-mkdir -p ~/.local/bin
-install -m 755 jjv-darwin-arm64 ~/.local/bin/jjv
-xattr -d com.apple.quarantine ~/.local/bin/jjv    # macOS, after a browser download
-```
-
-Or build it from a checkout with Go: `./build.sh` installs to `~/.local/bin/jjv`.
+`jjv update` installs the newest release over the current binary.
 
 The [`latest`](https://github.com/abexamir/jjv/releases/tag/latest) pre-release is built from
 every push to `main`.
@@ -88,6 +92,14 @@ curl -x socks5h://127.0.0.1:1080 https://example.com
 
 In Firefox, turn on "Proxy DNS when using SOCKS v5".
 
+Tab completion, for `~/.zshrc` (after `compinit`) or `~/.bashrc`:
+
+```sh
+eval "$(jjv completion zsh)"      # or bash
+```
+
+For fish: `jjv completion fish > ~/.config/fish/completions/jjv.fish`.
+
 `jjv help` lists every command.
 
 ## Split routing
@@ -116,6 +128,7 @@ Windows uses `%APPDATA%\jjv` and `%LOCALAPPDATA%\jjv`. `JJV_CONFIG`, `JJV_STATE`
 ## About
 
 - For personal use with your own JumpJump account. Not affiliated with JumpJump VPN.
+- jjv is under the [MIT license](LICENSE).
 - The tunnel is a patched [Xray-core](https://github.com/XTLS/Xray-core), under
   [MPL 2.0](third_party/xray-core/LICENSE). [docs/PROTOCOL.md](docs/PROTOCOL.md) explains the
   patch.

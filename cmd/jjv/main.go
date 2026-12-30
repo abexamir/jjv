@@ -65,6 +65,10 @@ func main() {
 		err = cmdAutostart(args)
 	case "env":
 		err = cmdEnv(args)
+	case "update":
+		err = cmdUpdate(args)
+	case "completion":
+		err = cmdCompletion(args)
 	case "version", "--version":
 		fmt.Println("jjv", versionString())
 	case "__serve": // hidden: the in-process tunnel daemon
@@ -112,6 +116,8 @@ usage:
   jjv env                                    print proxy variables: eval "$(jjv env)"
   jjv bootstrap                              create a device identity and store the API keys (login
                                              does this too when needed)
+  jjv update                                 install the newest release over this binary
+  jjv completion bash|zsh|fish               print a shell completion script
   jjv version                                show the version
 `)
 }

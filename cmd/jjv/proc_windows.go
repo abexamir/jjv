@@ -46,5 +46,7 @@ func isDaemon(pid int) bool {
 		return false
 	}
 	exe, err := os.Executable()
-	return err == nil && strings.EqualFold(windows.UTF16ToString(buf[:n]), exe)
+	image := windows.UTF16ToString(buf[:n])
+	// `jjv update` moves a running binary to exe.old.
+	return err == nil && (strings.EqualFold(image, exe) || strings.EqualFold(image, exe+".old"))
 }

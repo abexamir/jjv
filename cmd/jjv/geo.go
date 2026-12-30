@@ -20,16 +20,25 @@ const geoURL = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/
 
 // cmdGeo downloads the data behind geoip:/geosite: rules, through the tunnel when it is up.
 func cmdGeo(_ []string) error {
+	client, err := httpClient()
+	if err != nil {
+		return err
+	}
+	return fetchGeo(client, geoURL, jjvconf.AssetsDir)
+}
+
+// httpClient is for downloads. It goes through the tunnel when that is up.
+func httpClient() (*http.Client, error) {
 	client := &http.Client{Timeout: 5 * time.Minute}
 	if runningPid() > 0 {
 		s, err := jjvconf.LoadSettings()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		proxy := &url.URL{Scheme: "socks5h", Host: hostPort(dataplane.DialHost(s.Listen), s.Port)}
 		client.Transport = &http.Transport{Proxy: http.ProxyURL(proxy)}
 	}
-	return fetchGeo(client, geoURL, jjvconf.AssetsDir)
+	return client, nil
 }
 
 // fetchGeo installs both files only once both match their published checksums.
