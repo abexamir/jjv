@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/abexamir/jjv/internal/jjvconf"
@@ -17,10 +18,17 @@ import (
 
 const userAgent = "req/v3 (https://github.com/imroc/req)"
 
+var dialer = &net.Dialer{Timeout: 4 * time.Second}
+
+// SetDialControl sets a hook for every API connection's socket. Call it before any request.
+func SetDialControl(control func(network, address string, c syscall.RawConn) error) {
+	dialer.Control = control
+}
+
 // transport gives up quickly on hosts that don't accept connections, so that Call moves on.
 var transport = func() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.DialContext = (&net.Dialer{Timeout: 4 * time.Second}).DialContext
+	t.DialContext = dialer.DialContext
 	t.TLSHandshakeTimeout = 6 * time.Second
 	return t
 }()

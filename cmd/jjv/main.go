@@ -73,6 +73,10 @@ func main() {
 		err = cmdCompletion(args)
 	case "version", "--version":
 		fmt.Println("jjv", versionString())
+	case "mode":
+		err = cmdMode(args)
+	case "__launch": // hidden: starts the TUN daemon as root
+		err = cmdLaunch(args)
 	case "__serve": // hidden: the in-process tunnel daemon
 		err = cmdServe(args)
 	case "help", "-h", "--help":
@@ -104,6 +108,8 @@ usage:
   jjv up [--port N] [--listen ADDR]          start the proxy (SOCKS5 and HTTP, one port)
   jjv down                                   stop the proxy
   jjv restart [--port N] [--listen ADDR]     restart the proxy
+  jjv mode [proxy|tun]                       proxy: only programs you point at it use the tunnel
+                                             tun: the whole system does (asks for sudo)
   jjv status                                 show proxy + account state
   jjv test                                   compare egress with and without the proxy
   jjv use NODE                               select a saved node
@@ -293,6 +299,9 @@ func startNode(s jjvconf.Settings) error {
 	if err := dataplane.Validate(conf); err != nil {
 		return err
 	}
+	if err := authorize(s); err != nil {
+		return err
+	}
 	if runningPid() > 0 {
 		old, err := jjvconf.LoadSettings()
 		if err != nil {
@@ -314,7 +323,26 @@ func startNode(s jjvconf.Settings) error {
 	if err := jjvconf.WritePrivate(jjvconf.RunConfFile, conf); err != nil {
 		return err
 	}
-	cmd, err := launchDaemon()
+	if err := launch(s); err != nil {
+		return err
+	}
+	if ip := net.ParseIP(s.Listen); s.Listen != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		fmt.Fprintln(os.Stderr, "warning: this proxy has no password and is reachable from your network")
+	}
+	fmt.Printf(paint(green, "up")+": %s on socks5h://%s\n", node.Name, hostPort(s.Listen, s.Port))
+	if s.Tun() {
+		fmt.Println("the whole system now uses the tunnel; `jjv down` turns it off")
+		if w := dataplane.DNSWarning(); w != "" {
+			fmt.Fprintln(os.Stderr, "warning: "+w)
+		}
+	}
+	return nil
+}
+
+// launchDaemon starts the tunnel process and waits until it has written its pidfile.
+func launchDaemon(s jjvconf.Settings) error {
+	_ = os.Remove(jjvconf.PIDFile)
+	cmd, err := startDaemon()
 	if err != nil {
 		return err
 	}
@@ -326,15 +354,11 @@ func startNode(s jjvconf.Settings) error {
 			return fmt.Errorf("the tunnel exited at startup:\n%s", logTail())
 		case <-time.After(20 * time.Millisecond):
 		}
-		if dataplane.Listening(s.Listen, s.Port) {
-			if ip := net.ParseIP(s.Listen); s.Listen != "localhost" && (ip == nil || !ip.IsLoopback()) {
-				fmt.Fprintln(os.Stderr, "warning: this proxy has no password and is reachable from your network")
-			}
-			fmt.Printf(paint(green, "up")+": %s on socks5h://%s\n", node.Name, hostPort(s.Listen, s.Port))
+		if readPid() == cmd.Process.Pid && dataplane.Listening(s.Listen, s.Port) {
 			return nil
 		}
 	}
-	terminate(cmd.Process.Pid)
+	_ = terminate(cmd.Process.Pid)
 	return fmt.Errorf("the tunnel did not open its port; see %s", jjvconf.LogFile)
 }
 
@@ -358,7 +382,7 @@ func logTail() string {
 	return strings.TrimSpace(string(b))
 }
 
-func launchDaemon() (*exec.Cmd, error) {
+func startDaemon() (*exec.Cmd, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -368,6 +392,7 @@ func launchDaemon() (*exec.Cmd, error) {
 		return nil, err
 	}
 	defer logF.Close()
+	jjvconf.GiveBack(jjvconf.LogFile)
 	cmd := exec.Command(exe, "__serve", "--config", jjvconf.RunConfFile)
 	cmd.Stdout = logF
 	cmd.Stderr = logF
@@ -379,11 +404,12 @@ func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("__serve", flag.ExitOnError)
 	config := fs.String("config", jjvconf.RunConfFile, "")
 	_ = fs.Parse(args)
-	if err := os.WriteFile(jjvconf.PIDFile, []byte(fmt.Sprint(os.Getpid())), 0o600); err != nil {
-		return err
-	}
 	defer os.Remove(jjvconf.PIDFile)
-	return dataplane.RunConfig(*config)
+	return dataplane.RunConfig(*config, func() {
+		if err := jjvconf.WritePrivate(jjvconf.PIDFile, os.Getpid()); err != nil {
+			fmt.Fprintf(os.Stderr, "jjv: pidfile: %v\n", err)
+		}
+	})
 }
 
 func cmdDown(_ []string) error {
@@ -392,7 +418,9 @@ func cmdDown(_ []string) error {
 		fmt.Println("not running")
 		return nil
 	}
-	terminate(pid)
+	if terminate(pid) != nil { // a TUN daemon belongs to root and watches this file instead
+		_ = os.Remove(jjvconf.RunConfFile)
+	}
 	for i := 0; runningPid() == pid; i++ {
 		if i == 250 {
 			return fmt.Errorf("the tunnel (pid %d) did not stop", pid)
@@ -439,6 +467,7 @@ func cmdStatus(_ []string) error {
 		}
 		fmt.Printf("servers: %s\n", line)
 	}
+	fmt.Printf("%s\n", strings.Replace(describeMode(s), "mode: ", "mode:    ", 1))
 	fmt.Printf("socks5:  %s\n", hostPort(s.Listen, s.Port))
 	fmt.Printf("routing: %d rule(s), everything else %s\n", len(s.Rules), s.Default)
 	if sess, err := jjvconf.LoadSession(); err == nil {
@@ -457,7 +486,7 @@ func cmdTest(_ []string) error {
 	}
 	directDone := make(chan string, 1)
 	go func() {
-		direct, _ := trace("")
+		direct, _ := traceDirect()
 		directDone <- direct
 	}()
 	stop := working("testing")

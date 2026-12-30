@@ -26,6 +26,9 @@ GOOS=windows go vet ./cmd/jjv && GOOS=linux go vet ./cmd/jjv
 - `jjv test` should show another country through the proxy. The tunnel log is
   `~/.local/state/jjv/xray.log`.
 
+- `scripts/test-tun.sh` tests TUN mode end to end. It takes over the network and needs passwordless
+  sudo: run it in CI or a throwaway machine.
+
 ## Safety
 
 - Never print or commit secrets: API keys, session tokens, node configs, UUIDs, IPs of
@@ -58,4 +61,11 @@ GOOS=windows go vet ./cmd/jjv && GOOS=linux go vet ./cmd/jjv
 - `probe.go`: `Race` tests servers before connecting; `watch` does failover in the daemon by
   replacing the `proxy` outbound. Xray's own balancer needs a catch-all rule, which would stop
   `geoip:` rules from matching hostnames.
+- TUN mode (`tun*.go`): only the daemon runs as root, started through `sudo jjv __launch`. The user
+  stops it by removing its run config. Files it writes go back to the user (`GiveBack`).
+- Every TUN system change must vanish with the process: routes belong to the interface, macOS DNS is
+  a temporary `scutil` key, Linux DNS is a per-link `resolvectl` setting or a route to the
+  nameserver.
+- On macOS, never route `0.0.0.0/1`: it covers the default route's own address and cuts off the
+  tunnel. `0.0.0.0/0` is split safely by the core.
 - Only `coreType: xray` nodes with a vless/vmess/trojan/shadowsocks outbound are usable.

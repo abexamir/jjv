@@ -27,9 +27,25 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           test -z "$(gofmt -l cmd internal | tee /dev/stderr)"
-          shellcheck build.sh install.sh
+          shellcheck build.sh install.sh scripts/*.sh
       - run: go vet ./cmd/... ./internal/...
       - run: go test ./cmd/... ./internal/...
+
+  # Nothing waits for this job: macOS runners can take long to start.
+  tun:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go build -o jjv ./cmd/jjv
+      - run: scripts/test-tun.sh "$PWD/jjv"
 
   build:
     needs: test

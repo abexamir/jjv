@@ -19,10 +19,8 @@ func detach(cmd *exec.Cmd) {
 }
 
 // terminate asks the daemon to shut down (it closes xray and removes its pidfile).
-func terminate(pid int) {
-	if p, err := os.FindProcess(pid); err == nil {
-		_ = p.Signal(syscall.SIGTERM)
-	}
+func terminate(pid int) error {
+	return syscall.Kill(pid, syscall.SIGTERM)
 }
 
 // isDaemon reports whether pid is a tunnel started with our run config.

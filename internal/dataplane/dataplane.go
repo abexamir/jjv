@@ -94,21 +94,38 @@ func BuildConfig(node jjvconf.Node, s jjvconf.Settings) (map[string]any, error) 
 		}
 	}
 
+	sniffing := map[string]any{"enabled": true, "routeOnly": true,
+		"destOverride": []string{"http", "tls", "quic"}}
+	inbounds := []map[string]any{{
+		"tag": "socks", "protocol": "socks", "listen": s.Listen, "port": s.Port,
+		"settings": map[string]any{"auth": "noauth", "udp": true},
+		"sniffing": sniffing,
+	}}
+	if s.Tun() {
+		tun, err := tunInbound(sniffing)
+		if err != nil {
+			return nil, err
+		}
+		inbounds = append(inbounds, tun)
+		outs = append(outs, map[string]any{"tag": "dns-out", "protocol": "dns"})
+		rules = append([]map[string]any{{"inboundTag": []string{"tun"}, "port": "53", "outboundTag": "dns-out"}}, rules...)
+		// The servers may not carry IPv6. Refusing it makes programs use IPv4 at once.
+		rules = append(rules, map[string]any{"inboundTag": []string{"tun"}, "ip": []string{"::/0"}, "outboundTag": "block"})
+	}
+
 	conf := map[string]any{
-		"log": map[string]any{"loglevel": "warning"},
-		"inbounds": []map[string]any{{
-			"tag": "socks", "protocol": "socks", "listen": s.Listen, "port": s.Port,
-			"settings": map[string]any{"auth": "noauth", "udp": true},
-			"sniffing": map[string]any{"enabled": true, "routeOnly": true,
-				"destOverride": []string{"http", "tls", "quic"}},
-		}},
+		"log":       map[string]any{"loglevel": "warning"},
+		"inbounds":  inbounds,
 		"outbounds": outs,
 		"routing":   map[string]any{"domainStrategy": "AsIs", "rules": rules},
 	}
 	if hasIP {
-		// IP rules need hostnames resolved; resolve through the tunnel, not local DNS.
+		// IP rules need hostnames resolved.
 		conf["routing"].(map[string]any)["domainStrategy"] = "IPIfNonMatch"
-		conf["dns"] = map[string]any{"tag": "dns",
+	}
+	if hasIP || s.Tun() {
+		// Resolve through the tunnel, not local DNS.
+		conf["dns"] = map[string]any{"tag": "dns", "queryStrategy": "UseIPv4",
 			"servers": []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "tcp://8.8.8.8"}}
 		conf["routing"].(map[string]any)["rules"] =
 			append([]map[string]any{{"inboundTag": []string{"dns"}, "outboundTag": "proxy"}}, rules...)
@@ -206,9 +223,9 @@ func loadConfig(b []byte) (*core.Config, error) {
 }
 
 // RunConfig is the daemon body: load the xray config from a JSON file, start the embedded
-// core in-process, and block until SIGINT/SIGTERM, then shut it down cleanly. It never
-// returns until signalled.
-func RunConfig(confPath string) error {
+// core in-process, call ready, and block until SIGINT/SIGTERM, then shut it down cleanly. A TUN
+// daemon also stops when confPath is removed.
+func RunConfig(confPath string, ready func()) error {
 	b, err := os.ReadFile(confPath)
 	if err != nil {
 		return err
@@ -224,13 +241,48 @@ func RunConfig(confPath string) error {
 	if err := server.Start(); err != nil {
 		return fmt.Errorf("start: %w", err)
 	}
+	defer server.Close()
+	tun := tunName(b)
+	if tun != "" {
+		restore, err := setSystemDNS(tun)
+		if err != nil {
+			return fmt.Errorf("set DNS: %w", err)
+		}
+		defer restore()
+	}
 	_ = os.Remove(jjvconf.FailoverFile)
+	ready()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go watch(ctx, server, c)
-	<-ctx.Done()
-	server.Close()
+	if tun == "" {
+		<-ctx.Done()
+		return nil
+	}
+	// The user can't signal a root process, but can remove its config.
+	for sleep(ctx, 300*time.Millisecond) {
+		if _, err := os.Stat(confPath); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
 	return nil
+}
+
+// tunName returns the TUN interface in a run config, if it has one.
+func tunName(conf []byte) string {
+	var c struct {
+		Inbounds []struct {
+			Protocol string
+			Settings struct{ Name string }
+		}
+	}
+	_ = json.Unmarshal(conf, &c)
+	for _, in := range c.Inbounds {
+		if in.Protocol == "tun" {
+			return in.Settings.Name
+		}
+	}
+	return ""
 }
 
 // DialHost maps a listen address to one a local client can connect to.

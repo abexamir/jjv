@@ -23,10 +23,12 @@ func detach(cmd *exec.Cmd) {
 }
 
 // terminate stops the daemon process.
-func terminate(pid int) {
-	if p, err := os.FindProcess(pid); err == nil {
-		_ = p.Signal(syscall.SIGTERM) // Go maps this to TerminateProcess on Windows
+func terminate(pid int) error {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return err
 	}
+	return p.Signal(syscall.SIGTERM) // Go maps this to TerminateProcess on Windows
 }
 
 // isDaemon reports whether pid is a live process running this executable.

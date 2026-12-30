@@ -1,6 +1,7 @@
 package dataplane
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/abexamir/jjv/internal/jjvconf"
@@ -61,5 +62,29 @@ func TestBuildConfigRejectsMaskedNode(t *testing.T) {
 	n := jjvconf.Node{Name: "n", Native: true}
 	if _, err := BuildConfig(n, jjvconf.DefaultSettings()); err == nil {
 		t.Fatal("masked node accepted")
+	}
+}
+
+func TestTunConfig(t *testing.T) {
+	if !TunSupported {
+		t.Skip("no TUN mode here")
+	}
+	s := jjvconf.DefaultSettings()
+	s.Mode = jjvconf.ModeTun
+	s.Rules = []jjvconf.Rule{{Action: "direct", Target: "10.0.0.0/8"}}
+	conf, err := BuildConfig(jjvconf.Node{Name: "n", Outbound: map[string]any{"protocol": "freedom"}}, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate(conf); err != nil {
+		t.Fatal(err)
+	}
+	rules := conf["routing"].(map[string]any)["rules"].([]map[string]any)
+	if rules[0]["outboundTag"] != "proxy" || rules[1]["outboundTag"] != "dns-out" || rules[len(rules)-1]["outboundTag"] != "block" {
+		t.Errorf("rule order: %v", rules)
+	}
+	b, _ := json.Marshal(conf)
+	if tunName(b) == "" {
+		t.Error("the daemon would not see the TUN interface")
 	}
 }

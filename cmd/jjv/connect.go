@@ -129,6 +129,9 @@ func openAPI() (*apiSession, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := bypassTun(); err != nil {
+		return nil, err
+	}
 	refresh, err := jjvapi.RefreshAuth(cfg, keys)
 	return &apiSession{cfg, keys, refresh}, err
 }

@@ -14,7 +14,8 @@ Log in, pick a server, and get a local proxy with your own split-routing rules.
 - Serves SOCKS5 and HTTP on one local port.
 - Tests servers with real traffic before connecting, and picks the fastest.
 - Moves to a backup server by itself when the current one dies.
-- Leaves system DNS, routes and proxy settings alone. Only programs you point at it use it.
+- Proxy mode: only programs you point at it use the tunnel, and system settings stay untouched.
+- TUN mode, on macOS and Linux: the whole system uses the tunnel, DNS included.
 
 ## Install
 
@@ -110,6 +111,23 @@ eval "$(jjv completion zsh)"      # or bash
 For fish: `jjv completion fish > ~/.config/fish/completions/jjv.fish`.
 
 `jjv help` lists every command.
+
+## Whole-system tunnel
+
+```sh
+jjv mode tun      # everything goes through the tunnel; asks for your password
+jjv up            # if it was down
+jjv mode proxy    # back to the local proxy
+```
+
+- Run `jjv` as yourself, not with `sudo`. Only the tunnel process gets root. `jjv down` needs no
+  password.
+- DNS goes through the tunnel. Names that only your local network knows don't resolve.
+- Local networks stay direct. Split-routing rules work as in proxy mode.
+- IPv6 is refused, so that nothing bypasses the tunnel; programs fall back to IPv4.
+- `jjv down`, or a crash, returns the network to normal. It is not a kill switch: after a crash,
+  traffic goes out directly.
+- Turn other VPNs off first. `jjv autostart` works only in proxy mode. Windows has no TUN mode.
 
 ## Split routing
 

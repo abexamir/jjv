@@ -154,7 +154,17 @@ type Settings struct {
 	Port    int    `json:"port"`
 	Default string `json:"default"`
 	Rules   []Rule `json:"rules"`
+	Mode    string `json:"mode,omitempty"`
 }
+
+// The two modes: a local proxy, or a network interface that takes the whole system's traffic.
+const (
+	ModeProxy = "proxy"
+	ModeTun   = "tun"
+)
+
+// Tun reports whether TUN mode is selected.
+func (s Settings) Tun() bool { return s.Mode == ModeTun }
 
 // DefaultSettings returns the out-of-the-box routing: everything through the proxy.
 func DefaultSettings() Settings {
@@ -407,7 +417,17 @@ func WritePrivate(path string, v any) error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
+	GiveBack(tmp)
 	return os.Rename(tmp, path)
+}
+
+// GiveBack hands a file made by root under sudo to the user who ran sudo.
+func GiveBack(path string) {
+	uid, err1 := strconv.Atoi(os.Getenv("SUDO_UID"))
+	gid, err2 := strconv.Atoi(os.Getenv("SUDO_GID"))
+	if os.Geteuid() == 0 && err1 == nil && err2 == nil {
+		_ = os.Lchown(path, uid, gid)
+	}
 }
 
 // Slug normalizes a node/group name into a filesystem-safe key.

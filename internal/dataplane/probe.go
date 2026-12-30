@@ -27,6 +27,9 @@ import (
 // ProbeURL answers 204 with an empty body.
 var ProbeURL = "http://cp.cloudflare.com/generate_204"
 
+// ProbeInterface, if set, is the network interface that Race uses.
+var ProbeInterface string
+
 const (
 	probeTimeout = 5 * time.Second
 	raceGrace    = 400 * time.Millisecond
@@ -97,6 +100,19 @@ func probeServer(out map[string]any) (*core.Instance, error) {
 	out, err := proxyOutbound(out)
 	if err != nil {
 		return nil, err
+	}
+	if ProbeInterface != "" {
+		stream, _ := out["streamSettings"].(map[string]any)
+		if stream == nil {
+			stream = map[string]any{}
+			out["streamSettings"] = stream
+		}
+		sockopt, _ := stream["sockopt"].(map[string]any)
+		if sockopt == nil {
+			sockopt = map[string]any{}
+			stream["sockopt"] = sockopt
+		}
+		sockopt["interface"] = ProbeInterface
 	}
 	b, err := json.Marshal(map[string]any{
 		"log": map[string]any{"loglevel": "none"}, "outbounds": []any{out}})
