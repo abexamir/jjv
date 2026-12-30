@@ -6,12 +6,14 @@
 package jjvconf
 
 import (
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -212,10 +214,26 @@ func DevicePayload(extra map[string]any) (map[string]any, error) {
 			p[k] = v
 		}
 	}
+	p["appVer"] = appVer(d["appVer"])
 	for k, v := range extra {
 		p[k] = v
 	}
 	return p, nil
+}
+
+// DefaultAppVer is the app version reported to the server, which refuses old ones (43004).
+// JJV_APP_VER overrides it.
+const DefaultAppVer = 365
+
+// appVer is JJV_APP_VER, else the newer of the stored version and DefaultAppVer.
+func appVer(stored any) int {
+	if n, err := strconv.Atoi(os.Getenv("JJV_APP_VER")); err == nil && n > 0 {
+		return n
+	}
+	if n, ok := stored.(float64); ok && int(n) > DefaultAppVer {
+		return int(n)
+	}
+	return DefaultAppVer
 }
 
 // Session is the saved login result.
@@ -256,6 +274,11 @@ type CryptoKeys struct {
 	CryptoKeyHdr string `json:"crypto_key_hdr"`
 }
 
+// Valid reports whether the keys have the right shape.
+func (c CryptoKeys) Valid() bool {
+	return len(c.ReqKey) == 32 && len(c.RespKey) == 32 && c.CryptoKeyHdr != ""
+}
+
 // LoadCrypto reads crypto.json, letting JJV_* environment variables override each field.
 func LoadCrypto() (CryptoKeys, error) {
 	var c CryptoKeys
@@ -271,27 +294,43 @@ func LoadCrypto() (CryptoKeys, error) {
 	if v := os.Getenv("JJV_CRYPTO_KEY_HDR"); v != "" {
 		c.CryptoKeyHdr = v
 	}
-	if len(c.ReqKey) != 32 || len(c.RespKey) != 32 || c.CryptoKeyHdr == "" {
+	if !c.Valid() {
 		return c, ErrMissingKeys
 	}
 	return c, nil
 }
 
-// ApiConfig holds the API endpoint groups (xapi/xlog/xrouter) + deviceId.
+//go:embed endpoints.json
+var builtinEndpoints []byte
+
+// ApiConfig holds the API endpoint groups: xapi (login/data) and xrouter (getNodesV2).
 type ApiConfig struct {
 	ApiGroupUrls         map[string][]string `json:"apiGroupUrls"`
 	FallbackApiGroupUrls map[string][]string `json:"fallbackApiGroupUrls"`
-	DeviceID             string              `json:"deviceId"`
 }
 
-// LoadApiConf reads apiconfig.json.
+// LoadApiConf returns the endpoints from the optional apiconfig.json, followed by the
+// built-in ones as fallbacks.
 func LoadApiConf() (ApiConfig, error) {
 	var c ApiConfig
 	b, err := os.ReadFile(ApiConfFile)
-	if err != nil {
+	if err == nil {
+		err = json.Unmarshal(b, &c)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return c, fmt.Errorf("%s is not usable: %w", ApiConfFile, err)
+	}
+	var builtin map[string][]string
+	if err := json.Unmarshal(builtinEndpoints, &builtin); err != nil {
 		return c, err
 	}
-	return c, json.Unmarshal(b, &c)
+	if c.FallbackApiGroupUrls == nil {
+		c.FallbackApiGroupUrls = map[string][]string{}
+	}
+	for group, urls := range builtin {
+		c.FallbackApiGroupUrls[group] = append(c.FallbackApiGroupUrls[group], urls...)
+	}
+	return c, nil
 }
 
 // Node is a saved server node (nodes/<slug>.json). Native marks a node that only the
@@ -375,8 +414,8 @@ func Slug(text string) string {
 
 // Sentinel errors callers can distinguish.
 var (
-	ErrMissingKeys = errors.New("signed-API keys not configured; set ~/.config/jjv/crypto.json " +
+	ErrMissingKeys = errors.New("API keys not configured; run `jjv login` in a terminal to enter them, or set crypto.json " +
 		"(req_key/resp_key/crypto_key_hdr) or JJV_REQ_KEY/JJV_RESP_KEY/JJV_CRYPTO_KEY_HDR")
 	ErrNoNode   = errors.New("no node selected; run `jjv connect <code>`")
-	ErrNoDevice = errors.New("no device identity; import one with `jjv bundle import`")
+	ErrNoDevice = errors.New("no device identity; run `jjv login`")
 )

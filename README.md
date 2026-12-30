@@ -17,21 +17,28 @@ On macOS, clear the quarantine flag of a browser download:
 
 ## Set up
 
-jjv needs three things in `~/.config/jjv`: a device identity, the API endpoints, and the API
-keys (`crypto.json` with `req_key`, `resp_key`, `crypto_key_hdr`).
+```sh
+jjv login                 # asks for the API keys once, then your account
+jjv connect strasbourg
+```
 
-- **From a machine that already works** (any system):
+- The first login creates this machine's device identity. The API endpoints are built in.
+- The API keys are `req_key`, `resp_key` and `crypto_key_hdr`. They are not in this repo. They
+  are stored in `~/.config/jjv/crypto.json`, or set `JJV_REQ_KEY`, `JJV_RESP_KEY` and
+  `JJV_CRYPTO_KEY_HDR`.
+- If login reports error `43004`, update jjv or set `JJV_APP_VER` to a newer app version.
+- An `apiconfig.json` in `~/.config/jjv` adds endpoints that are tried before the built-in ones.
 
-  ```sh
-  jjv bundle export setup.json      # there
-  jjv bundle import setup.json      # here
-  jjv up
-  ```
+To copy a working setup to another machine, on any system:
 
-  The bundle holds your session, server credentials and API keys. Keep it private and delete
-  it afterwards. `--tunnel-only` leaves out the account session and API keys.
-- **From the macOS app:** open the app once, add `crypto.json`, then run `jjv bootstrap` and
-  `jjv login`.
+```sh
+jjv bundle export setup.json      # there
+jjv bundle import setup.json      # here
+jjv up
+```
+
+The bundle holds your session, device identity, server credentials and API keys. Keep it private
+and delete it afterwards. `--tunnel-only` leaves out the account session and API keys.
 
 ## Everyday use
 
