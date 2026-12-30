@@ -46,6 +46,7 @@ dns_leaks() {
 		wire=$(ip route show default | awk '{ print $5; exit }')
 	fi
 	name="jjv-test-$$-$(date +%s).example.net"
+	# shellcheck disable=SC2024 # the file is meant to be ours, not root's
 	sudo tcpdump -lni "$wire" udp port 53 >"$dir/wire" 2>/dev/null &
 	sleep 3
 	python3 -c 'import socket, sys
