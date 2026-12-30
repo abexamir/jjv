@@ -1,9 +1,9 @@
-# JumpJump fork VMess handshake — reverse-engineered spec (verified)
+# JumpJump VMess handshake
 
-The premium nodes use **vmess + ws + mux, security=none** (stock xray config shape). The ONLY
-proprietary delta vs stock xray-core 26.9.9 is a modified VMess-AEAD request header, carried as
-WebSocket early-data (path `?ed=2560` → base64url in the `Sec-WebSocket-Protocol` header).
-Everything else (ws transport, decoy headers, mux framing, vmess body stream) is stock.
+Premium nodes use vmess over WebSocket with `security=none`. They differ from stock Xray-core
+v26.9.9 in one place: the VMess-AEAD request header. It travels as WebSocket early data (path
+`?ed=2560`, base64url in the `Sec-WebSocket-Protocol` header). `third_party/vmess-jjv.patch`
+implements the difference.
 
 ## Header wire layout (identical structure to stock VMess-AEAD)
 ```
@@ -13,7 +13,7 @@ Everything else (ws transport, decoy headers, mux framing, vmess body stream) is
 [42:..]  encHeader (L+16) = AES-128-GCM( key=hdrKey, iv=hdrIV, aad=authid ) of the L-byte command
 ```
 
-## Key derivation — the two real changes
+## Key derivation
 - **AEAD base key = the raw UUID (16 bytes)**  (stock uses cmdKey = md5(uuid ‖ "c48619fe-8f02-49e0-b9e9-edf763e17e21"))
 - **KDF authid-param = the UUID**, **AAD = the UUID**
 - KDF itself is stock VMess nested-HMAC-SHA256 with salt "VMess AEAD KDF":
@@ -22,7 +22,11 @@ Everything else (ws transport, decoy headers, mux framing, vmess body stream) is
   - hdrKey = KDF16(uuid, "VMess Header AEAD Key",          authid, connNonce)
   - hdrIV  = KDF  (uuid, "VMess Header AEAD Nonce",         authid, connNonce)[:12]
 
-## Command plaintext (L bytes = 38 + padLen + 4)
+## Command plaintext
+
+This is what the official client sends (L = 38 + padLen + 4 bytes). jjv strips `mux` and sends
+the stock command with a target address instead, which the servers also accept.
+
 ```
 [0]      version          = 0x01
 [1:17]   requestBodyIV    (random 16)
@@ -33,11 +37,5 @@ Everything else (ws transport, decoy headers, mux framing, vmess body stream) is
 [36]     reserved         = 0x00
 [37]     command          = 0x03   (CUSTOM: "mux", NO address — stock mux uses cmd=1 to v1.mux.cool:9527)
 [38 : 38+padLen]  random padding
-[last 4] fnv1a-32(all preceding command bytes)   <-- verified MATCH on 3 samples
+[last 4] fnv1a-32(all preceding command bytes)
 ```
-The omitted address (stock sends addrType+v1.mux.cool+port) is the ~32-byte size reduction.
-
-## Body stream (after header) + mux
-Presumed stock: vmess AES-128-GCM chunk stream (option 0x0d → chunk+masking+global-padding),
-keyed by requestBodyKey/IV; mux frames inside target the real destination. These are the fork's
-open-source deps (xray mux / sing-mux). To be confirmed during the build/connect test.

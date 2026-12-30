@@ -1,19 +1,44 @@
-# jjv
+<p align="center">
+  <img src="docs/logo.svg" alt="" width="128">
+</p>
+<h1 align="center">jjv</h1>
+<p align="center">An unofficial command-line client for JumpJump VPN, in one binary.</p>
+<p align="center">
+  <a href="https://github.com/abexamir/jjv/actions/workflows/build.yml"><img src="https://github.com/abexamir/jjv/actions/workflows/build.yml/badge.svg?branch=main" alt="Build status"></a>
+  <a href="https://github.com/abexamir/jjv/releases/latest"><img src="https://img.shields.io/github/v/release/abexamir/jjv" alt="Latest release"></a>
+</p>
 
-A command-line client for JumpJump VPN in one binary. Log in, pick a server, and get a local
-proxy (SOCKS5 and HTTP on one port) with your own split-routing rules. No app, no
-system-wide VPN.
+Log in, pick a server, and get a local proxy with your own split-routing rules.
+
+- Runs on macOS, Linux and Windows. The official app is not needed.
+- Serves SOCKS5 and HTTP on one local port.
+- Leaves system DNS, routes and proxy settings alone. Only programs you point at it use it.
 
 ## Install
 
-Take the binary for your system from the [releases](../../releases), or build it (needs Go):
+Download the binary for your system from the
+[latest release](https://github.com/abexamir/jjv/releases/latest):
+
+| System | File |
+|---|---|
+| macOS, Apple silicon | `jjv-darwin-arm64` |
+| macOS, Intel | `jjv-darwin-amd64` |
+| Linux, x86-64 | `jjv-linux-amd64` |
+| Linux, ARM64 | `jjv-linux-arm64` |
+| Windows, x86-64 | `jjv-windows-amd64.exe` |
+
+On macOS and Linux, put it on your `PATH`:
 
 ```sh
-./build.sh          # installs to ~/.local/bin/jjv
+mkdir -p ~/.local/bin
+install -m 755 jjv-darwin-arm64 ~/.local/bin/jjv
+xattr -d com.apple.quarantine ~/.local/bin/jjv    # macOS, after a browser download
 ```
 
-On macOS, clear the quarantine flag of a browser download:
-`xattr -d com.apple.quarantine jjv`.
+Or build it from a checkout with Go: `./build.sh` installs to `~/.local/bin/jjv`.
+
+The [`latest`](https://github.com/abexamir/jjv/releases/tag/latest) pre-release is built from
+every push to `main`.
 
 ## Set up
 
@@ -55,6 +80,16 @@ eval "$(jjv env)"         # point this shell's tools at the proxy
 The proxy listens on `127.0.0.1:1080`. `--port` and `--listen` change that and are remembered.
 It has no password, so don't bind it to a public address.
 
+Let the proxy look up hostnames, or local DNS can still block or leak them:
+
+```sh
+curl -x socks5h://127.0.0.1:1080 https://example.com
+```
+
+In Firefox, turn on "Proxy DNS when using SOCKS v5".
+
+`jjv help` lists every command.
+
 ## Split routing
 
 The first matching rule wins. Run `jjv restart` to apply changes.
@@ -78,4 +113,9 @@ Targets: a domain, an IP or range, `geosite:`, `geoip:`, `full:`, `keyword:`, `r
 Windows uses `%APPDATA%\jjv` and `%LOCALAPPDATA%\jjv`. `JJV_CONFIG`, `JJV_STATE` and
 `JJV_SHARE` override each.
 
-For personal use with your own JumpJump account.
+## About
+
+- For personal use with your own JumpJump account. Not affiliated with JumpJump VPN.
+- The tunnel is a patched [Xray-core](https://github.com/XTLS/Xray-core), under
+  [MPL 2.0](third_party/xray-core/LICENSE). [docs/PROTOCOL.md](docs/PROTOCOL.md) explains the
+  patch.
