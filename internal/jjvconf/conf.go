@@ -91,6 +91,8 @@ var (
 	RunConfFile = join(StateDir, "run.json")
 	PIDFile     = join(StateDir, "xray.pid")
 	LogFile     = join(StateDir, "xray.log")
+	// FailoverFile exists while the tunnel runs on a backup server.
+	FailoverFile = join(StateDir, "failover.json")
 
 	AssetsDir = assetsDir()
 )
@@ -342,6 +344,22 @@ type Node struct {
 	Synced   int64          `json:"synced"`
 	Native   bool           `json:"native,omitempty"`
 	Outbound map[string]any `json:"outbound,omitempty"`
+	// Backups are more servers of the same group, for failover.
+	Backups []map[string]any `json:"backups,omitempty"`
+}
+
+// Failover records which of a node's servers the tunnel moved to, counting from 1.
+type Failover struct {
+	Server int   `json:"server"`
+	Of     int   `json:"of"`
+	Since  int64 `json:"since"`
+}
+
+// LoadFailover reports the current failover, if there is one.
+func LoadFailover() (Failover, bool) {
+	var f Failover
+	b, err := os.ReadFile(FailoverFile)
+	return f, err == nil && json.Unmarshal(b, &f) == nil && f.Server > 1
 }
 
 // LoadNode reads a saved node by name (defaults to the selected node in settings).

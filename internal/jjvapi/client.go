@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -15,6 +16,14 @@ import (
 )
 
 const userAgent = "req/v3 (https://github.com/imroc/req)"
+
+// transport gives up quickly on hosts that don't accept connections, so that Call moves on.
+var transport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = (&net.Dialer{Timeout: 4 * time.Second}).DialContext
+	t.TLSHandshakeTimeout = 6 * time.Second
+	return t
+}()
 
 // Request is one signed API call. BodyContent is the JSON-stringified payload (the device
 // identity block plus per-endpoint fields such as authorization or groupParam); the crypto
@@ -83,7 +92,7 @@ func Call(cfg jjvconf.ApiConfig, keys jjvconf.CryptoKeys, req Request) (Response
 		timeout = 30000
 	}
 
-	client := &http.Client{Timeout: time.Duration(timeout)*time.Millisecond + 10*time.Second}
+	client := &http.Client{Transport: transport, Timeout: time.Duration(timeout)*time.Millisecond + 10*time.Second}
 	var lastErr string
 	for _, base := range urls {
 		// Encrypt per attempt: the server rejects a stale timestamp, and earlier dead hosts

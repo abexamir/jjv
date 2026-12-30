@@ -55,4 +55,7 @@ GOOS=windows go vet ./cmd/jjv && GOOS=linux go vet ./cmd/jjv
 ## Data plane
 
 - Strip `mux` from node outbounds: the vendor's h2mux stalls upstream xray.
+- `probe.go`: `Race` tests servers before connecting; `watch` does failover in the daemon by
+  replacing the `proxy` outbound. Xray's own balancer needs a catch-all rule, which would stop
+  `geoip:` rules from matching hostnames.
 - Only `coreType: xray` nodes with a vless/vmess/trojan/shadowsocks outbound are usable.

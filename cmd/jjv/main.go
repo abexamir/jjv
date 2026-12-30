@@ -39,6 +39,8 @@ func main() {
 		err = cmdServers(args)
 	case "connect":
 		err = cmdConnect(args)
+	case "ping":
+		err = cmdPing(args)
 	case "up":
 		err = cmdUp(args)
 	case "down":
@@ -94,9 +96,11 @@ usage:
   jjv whoami                                 show the logged-in account
   jjv logout                                 forget the session
   jjv servers [FILTER]                       list available server groups
+  jjv ping [FILTER]                          test servers with real traffic, fastest first
   jjv connect [SERVER] [--port N] [--listen ADDR]
-                                             fetch a server by code or name and start the proxy
+                                             test a server by code or name and start the proxy
                                              on it; without SERVER, refetch the current one
+  jjv connect --fastest [FILTER]             connect to the fastest matching server
   jjv up [--port N] [--listen ADDR]          start the proxy (SOCKS5 and HTTP, one port)
   jjv down                                   stop the proxy
   jjv restart [--port N] [--listen ADDR]     restart the proxy
@@ -192,10 +196,6 @@ func cmdLogout(_ []string) error {
 }
 
 func cmdServers(args []string) error {
-	filter := ""
-	if len(args) > 0 {
-		filter = strings.ToLower(args[0])
-	}
 	cfg, keys, err := loadAPI()
 	if err != nil {
 		return err
@@ -204,116 +204,18 @@ func cmdServers(args []string) error {
 	if err != nil {
 		return err
 	}
-	groups := refresh.Groups
-	for _, g := range groups {
-		if filter != "" &&
-			!strings.Contains(strings.ToLower(g.Name+" "+g.Country+" "+g.Code), filter) {
-			continue
-		}
+	for _, g := range filterGroups(refresh.Groups, strings.Join(args, " ")) {
 		tier := "free"
 		if g.MemberLevel > 0 {
 			tier = "vip"
 		}
-		fmt.Printf("%-16s %-26s %-20s %-5s %s\n", g.Code, g.Name, g.Country, tier, g.Congestion)
+		load := g.Congestion
+		if c, ok := map[string]string{"low": green, "medium": yellow, "high": red}[load]; ok {
+			load = paint(c, load)
+		}
+		fmt.Printf("%s %-26s %-20s %-5s %s\n", paint(bold, fmt.Sprintf("%-16s", g.Code)), g.Name, g.Country, tier, load)
 	}
 	return nil
-}
-
-func cmdConnect(args []string) error {
-	pos, port, listen := proxyFlags("connect", args)
-	query := strings.Join(pos, " ")
-	s, err := loadSettings(port, listen)
-	if err != nil {
-		return err
-	}
-	if query == "" && s.Node == "" {
-		return fmt.Errorf("usage: jjv connect <server>; see `jjv servers`")
-	}
-	cfg, keys, err := loadAPI()
-	if err != nil {
-		return err
-	}
-	refresh, err := jjvapi.RefreshAuth(cfg, keys)
-	if err != nil {
-		return err
-	}
-	group, err := findGroup(refresh.Groups, query, s.Node)
-	if err != nil {
-		return err
-	}
-	nodes, err := jjvapi.GetNodes(cfg, keys, refresh.Authorization, refresh.Geo, refresh.AppCfg, group.Param)
-	if err != nil {
-		return err
-	}
-	name := group.Name
-	if name == "" {
-		name = group.Code
-	}
-	key := nodeKey(group)
-
-	var outbound map[string]any
-	for _, n := range nodes {
-		if o, ok := jjvapi.ExtractOutbound(n); ok {
-			outbound = o
-			break
-		}
-	}
-	if outbound == nil {
-		return fmt.Errorf("the group served no xray node (sing-box only); only the official app can use it")
-	}
-	outbound["tag"] = "proxy"
-	delete(outbound, "mux")
-
-	node := jjvconf.Node{Name: key, Title: name, Country: group.Country,
-		Synced: time.Now().Unix(), Outbound: outbound}
-	if err := jjvconf.SaveNode(node); err != nil {
-		return err
-	}
-	s.Node = key
-	fmt.Printf("fetched: %s (%s)\n", name, group.Country)
-	return startNode(s)
-}
-
-// nodeKey is the name a group's node is saved under.
-func nodeKey(g jjvapi.Group) string {
-	name := g.Name
-	if name == "" {
-		name = g.Code
-	}
-	return jjvconf.Slug(name + "-" + g.Code)
-}
-
-// findGroup resolves query to one server: an exact code, else the only one whose name,
-// country or code contains it. An empty query means the server behind the saved node current.
-func findGroup(groups []jjvapi.Group, query, current string) (jjvapi.Group, error) {
-	var hits []jjvapi.Group
-	for _, g := range groups {
-		if query == "" {
-			if nodeKey(g) == current {
-				return g, nil
-			}
-			continue
-		}
-		if g.Code == query {
-			return g, nil
-		}
-		if strings.Contains(strings.ToLower(g.Name+" "+g.Country+" "+g.Code), strings.ToLower(query)) {
-			hits = append(hits, g)
-		}
-	}
-	switch {
-	case query == "":
-		return jjvapi.Group{}, fmt.Errorf("the current server '%s' is no longer offered; see `jjv servers`", current)
-	case len(hits) == 0:
-		return jjvapi.Group{}, fmt.Errorf("no server matches '%s'; see `jjv servers`", query)
-	case len(hits) > 1:
-		var b strings.Builder
-		for _, g := range hits[:min(len(hits), 15)] {
-			fmt.Fprintf(&b, "\n  %-16s %s (%s)", g.Code, g.Name, g.Country)
-		}
-		return jjvapi.Group{}, fmt.Errorf("%d servers match '%s'; pick one by code:%s", len(hits), query, b.String())
-	}
-	return hits[0], nil
 }
 
 func cmdUp(args []string) error {
@@ -334,10 +236,14 @@ func cmdUp(args []string) error {
 // proxyFlags parses --port/-p and --listen, which may come before or after positionals.
 func proxyFlags(name string, args []string) (pos []string, port int, listen string) {
 	fs := flag.NewFlagSet(name, flag.ExitOnError)
-	fs.IntVar(&port, "port", 0, "SOCKS port (remembered; default 1080)")
-	fs.IntVar(&port, "p", 0, "shorthand for --port")
-	fs.StringVar(&listen, "listen", "", "listen address (remembered; default 127.0.0.1)")
+	addProxyFlags(fs, &port, &listen)
 	return parseMixed(fs, args), port, listen
+}
+
+func addProxyFlags(fs *flag.FlagSet, port *int, listen *string) {
+	fs.IntVar(port, "port", 0, "SOCKS port (remembered; default 1080)")
+	fs.IntVar(port, "p", 0, "shorthand for --port")
+	fs.StringVar(listen, "listen", "", "listen address (remembered; default 127.0.0.1)")
 }
 
 // parseMixed parses flags that may be interleaved with positionals, which it returns.
@@ -414,17 +320,17 @@ func startNode(s jjvconf.Settings) error {
 	}
 	exited := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(exited) }()
-	for i := 0; i < 100; i++ {
+	for i := 0; i < 500; i++ {
 		select {
 		case <-exited:
 			return fmt.Errorf("the tunnel exited at startup:\n%s", logTail())
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(20 * time.Millisecond):
 		}
 		if dataplane.Listening(s.Listen, s.Port) {
 			if ip := net.ParseIP(s.Listen); s.Listen != "localhost" && (ip == nil || !ip.IsLoopback()) {
 				fmt.Fprintln(os.Stderr, "warning: this proxy has no password and is reachable from your network")
 			}
-			fmt.Printf("up: %s on socks5h://%s\n", node.Name, hostPort(s.Listen, s.Port))
+			fmt.Printf(paint(green, "up")+": %s on socks5h://%s\n", node.Name, hostPort(s.Listen, s.Port))
 			return nil
 		}
 	}
@@ -488,13 +394,14 @@ func cmdDown(_ []string) error {
 	}
 	terminate(pid)
 	for i := 0; runningPid() == pid; i++ {
-		if i == 50 {
+		if i == 250 {
 			return fmt.Errorf("the tunnel (pid %d) did not stop", pid)
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	_ = os.Remove(jjvconf.PIDFile)
 	_ = os.Remove(jjvconf.RunConfFile)
+	_ = os.Remove(jjvconf.FailoverFile)
 	fmt.Println("down")
 	return nil
 }
@@ -516,15 +423,22 @@ func cmdStatus(_ []string) error {
 	if err != nil {
 		return err
 	}
-	state := "down"
+	state := paint(red, "down")
 	if pid := runningPid(); pid > 0 {
-		state = fmt.Sprintf("up (pid %d)", pid)
+		state = paint(green, "up") + fmt.Sprintf(" (pid %d%s)", pid, uptime())
 		if !dataplane.Listening(s.Listen, s.Port) {
-			state = fmt.Sprintf("not answering (pid %d); see %s", pid, jjvconf.LogFile)
+			state = fmt.Sprintf(paint(red, "not answering")+" (pid %d); see %s", pid, jjvconf.LogFile)
 		}
 	}
 	fmt.Printf("state:   %s\n", state)
-	fmt.Printf("node:    %s\n", orDash(s.Node))
+	fmt.Printf("node:    %s\n", paint(bold, orDash(s.Node)))
+	if node, err := jjvconf.LoadNode(s.Node); err == nil && len(node.Backups) > 0 {
+		line := fmt.Sprintf("%d, with automatic failover", len(node.Backups)+1)
+		if f, ok := jjvconf.LoadFailover(); ok {
+			line += paint(yellow, fmt.Sprintf("; on server %d since %s", f.Server, time.Unix(f.Since, 0).Format("Jan 2 15:04")))
+		}
+		fmt.Printf("servers: %s\n", line)
+	}
 	fmt.Printf("socks5:  %s\n", hostPort(s.Listen, s.Port))
 	fmt.Printf("routing: %d rule(s), everything else %s\n", len(s.Rules), s.Default)
 	if sess, err := jjvconf.LoadSession(); err == nil {
@@ -541,10 +455,21 @@ func cmdTest(_ []string) error {
 	if err != nil {
 		return err
 	}
-	direct, _ := trace("")
+	directDone := make(chan string, 1)
+	go func() {
+		direct, _ := trace("")
+		directDone <- direct
+	}()
+	stop := working("testing")
 	viaProxy, ok := trace("socks5h://" + hostPort(dataplane.DialHost(s.Listen), s.Port))
+	direct := <-directDone
+	delay, delayErr := proxyDelay()
+	stop()
 	fmt.Printf("without proxy: %s\n", direct)
 	fmt.Printf("through proxy: %s\n", viaProxy)
+	if delayErr == nil {
+		fmt.Printf("response time: %s\n", strings.TrimSpace(latency(delay)))
+	}
 	if !ok {
 		return fmt.Errorf("proxy test failed; the server may have expired, refetch it with `jjv connect`")
 	}
@@ -599,6 +524,40 @@ func cmdNodes(_ []string) error {
 }
 
 // ---- helpers ----
+
+// uptime reads the daemon's age from its pidfile, which it writes at startup.
+func uptime() string {
+	fi, err := os.Stat(jjvconf.PIDFile)
+	if err != nil {
+		return ""
+	}
+	d := time.Since(fi.ModTime())
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf(", for %ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf(", for %dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf(", for %dh%dm", int(d.Hours()), int(d.Minutes())%60)
+	}
+	return fmt.Sprintf(", for %d days", int(d.Hours()/24))
+}
+
+// proxyDelay times one small request through the running proxy.
+func proxyDelay() (time.Duration, error) {
+	client, err := httpClient()
+	if err != nil {
+		return 0, err
+	}
+	client.Timeout = 10 * time.Second
+	start := time.Now()
+	resp, err := client.Get(dataplane.ProbeURL)
+	if err != nil {
+		return 0, err
+	}
+	resp.Body.Close()
+	return time.Since(start), nil
+}
 
 func readPid() int {
 	b, err := os.ReadFile(jjvconf.PIDFile)

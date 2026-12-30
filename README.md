@@ -12,6 +12,8 @@ Log in, pick a server, and get a local proxy with your own split-routing rules.
 
 - Runs on macOS, Linux and Windows. The official app is not needed.
 - Serves SOCKS5 and HTTP on one local port.
+- Tests servers with real traffic before connecting, and picks the fastest.
+- Moves to a backup server by itself when the current one dies.
 - Leaves system DNS, routes and proxy settings alone. Only programs you point at it use it.
 
 ## Install
@@ -73,13 +75,20 @@ and delete it afterwards. `--tunnel-only` leaves out the account session and API
 
 ```sh
 jjv servers germany       # list servers, optionally filtered
+jjv ping germany          # test servers with real traffic, fastest first
 jjv connect strasbourg    # connect by name or code
+jjv connect --fastest     # test everything and take the fastest; add a filter to narrow it
 jjv connect               # refetch the current server, e.g. when it has expired
 jjv up / down / restart / status
 jjv test                  # compare your IP with and without the proxy
 jjv autostart on          # start at login
 eval "$(jjv env)"         # point this shell's tools at the proxy
 ```
+
+- `connect` keeps the current tunnel if the new server doesn't answer. `--force` skips the test.
+- While up, the tunnel sends a small request to Cloudflare through the server every 20 seconds.
+  After two failures it moves to the fastest backup in the same location. `jjv status` shows it.
+- `NO_COLOR=1` turns colors off.
 
 The proxy listens on `127.0.0.1:1080`. `--port` and `--listen` change that and are remembered.
 It has no password, so don't bind it to a public address.

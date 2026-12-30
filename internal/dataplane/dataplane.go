@@ -9,6 +9,7 @@ package dataplane
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,15 +49,13 @@ func BuildConfig(node jjvconf.Node, s jjvconf.Settings) (map[string]any, error) 
 		return nil, fmt.Errorf("'%s' only runs in the official app; "+
 			"fetch another with `jjv connect <server>`", node.Name)
 	}
-	out, err := cloneMap(node.Outbound)
+	if node.Outbound == nil {
+		return nil, errors.New("node has no outbound; run `jjv connect <server>` first")
+	}
+	out, err := proxyOutbound(node.Outbound)
 	if err != nil {
 		return nil, err
 	}
-	if out == nil {
-		return nil, errors.New("node has no outbound; run `jjv connect <server>` first")
-	}
-	out["tag"] = "proxy"
-	delete(out, "mux")
 
 	var rules []map[string]any
 	hasIP := false
@@ -82,6 +81,18 @@ func BuildConfig(node jjvconf.Node, s jjvconf.Settings) (map[string]any, error) 
 	sort.SliceStable(outs, func(i, j int) bool {
 		return outs[i]["tag"] == s.Default && outs[j]["tag"] != s.Default
 	})
+
+	// Failover candidates, including the first server so that it can be returned to.
+	if len(node.Backups) > 0 {
+		for i, o := range append([]map[string]any{node.Outbound}, node.Backups...) {
+			b, err := proxyOutbound(o)
+			if err != nil {
+				return nil, err
+			}
+			b["tag"] = fmt.Sprint(backupPrefix, i)
+			outs = append(outs, b)
+		}
+	}
 
 	conf := map[string]any{
 		"log": map[string]any{"loglevel": "warning"},
@@ -127,6 +138,20 @@ func RuleKind(target string) (string, string, error) {
 		return "", "", fmt.Errorf("not a domain, IP range or geosite:/geoip: matcher: %s", target)
 	}
 	return "domain", "domain:" + strings.ToLower(d), nil
+}
+
+// proxyOutbound copies a node outbound, tags it "proxy" and strips mux.
+func proxyOutbound(o map[string]any) (map[string]any, error) {
+	out, err := cloneMap(o)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, errors.New("empty outbound")
+	}
+	out["tag"] = "proxy"
+	delete(out, "mux")
+	return out, nil
 }
 
 func cloneMap(m map[string]any) (map[string]any, error) {
@@ -199,9 +224,11 @@ func RunConfig(confPath string) error {
 	if err := server.Start(); err != nil {
 		return fmt.Errorf("start: %w", err)
 	}
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
-	<-sigs
+	_ = os.Remove(jjvconf.FailoverFile)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go watch(ctx, server, c)
+	<-ctx.Done()
 	server.Close()
 	return nil
 }

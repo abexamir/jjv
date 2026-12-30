@@ -8,7 +8,7 @@ import (
 
 // subcommands maps each public command to the words that can follow it.
 var subcommands = []struct{ name, next string }{
-	{"login", ""}, {"whoami", ""}, {"logout", ""}, {"servers", ""}, {"connect", ""}, {"up", ""},
+	{"login", ""}, {"whoami", ""}, {"logout", ""}, {"servers", ""}, {"ping", ""}, {"connect", "--fastest"}, {"up", ""},
 	{"down", ""}, {"restart", ""}, {"status", ""}, {"test", ""}, {"use", ""}, {"nodes", ""},
 	{"rule", "list proxy direct block rm clear default"}, {"bundle", "export import"}, {"geo", ""},
 	{"autostart", "on off"}, {"env", ""}, {"bootstrap", ""}, {"update", ""},
