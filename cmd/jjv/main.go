@@ -110,7 +110,8 @@ usage:
   jjv geo                                    download or update geoip:/geosite: rule data
   jjv autostart on|off                       start the proxy at login
   jjv env                                    print proxy variables: eval "$(jjv env)"
-  jjv bootstrap                              set up device identity + API endpoints (from the app, or self-generated)
+  jjv bootstrap                              create a device identity and store the API keys (login
+                                             does this too when needed)
   jjv version                                show the version
 `)
 }
@@ -119,7 +120,7 @@ usage:
 func loadAPI() (jjvconf.ApiConfig, jjvconf.CryptoKeys, error) {
 	cfg, err := jjvconf.LoadApiConf()
 	if err != nil {
-		return cfg, jjvconf.CryptoKeys{}, fmt.Errorf("no API config; import a setup with `jjv bundle import`: %w", err)
+		return cfg, jjvconf.CryptoKeys{}, err
 	}
 	keys, err := jjvconf.LoadCrypto()
 	if err != nil {
@@ -134,6 +135,12 @@ func cmdLogin(args []string) error {
 	pass := fs.String("password", "", "password (prompted securely if omitted)")
 	_ = fs.Parse(args)
 
+	if _, err := ensureDevice(); err != nil {
+		return err
+	}
+	if err := ensureKeys(); err != nil {
+		return err
+	}
 	u := strings.TrimSpace(*user)
 	if u == "" {
 		fmt.Print("email: ")

@@ -3,103 +3,85 @@ package main
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/term"
 
 	"github.com/abexamir/jjv/internal/jjvconf"
 )
 
-// cmdBootstrap sets up this machine's device identity and API endpoints. On macOS it captures
-// both from the installed app; everywhere else — or when the app's data is unavailable — it
-// generates a fresh deviceId, which the server accepts and registers at first login, so no
-// official client is required. An existing device identity is kept, only refreshed.
+// cmdBootstrap prepares this machine for `jjv login`, which also does it when needed.
 func cmdBootstrap(_ []string) error {
-	// Best-effort: the installed macOS app carries a registered device id + the API endpoints.
-	appID, rawAPI, appVer := "", "", ""
-	if runtime.GOOS == "darwin" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return err
-		}
-		const app = "app.jumpjumpvpn.jumpjumpvpn"
-		prefs := filepath.Join(home, "Library/Containers", app, "Data/Library/Preferences", app+".plist")
-		pref := func(key string) string {
-			return output("plutil", "-extract", `flutter\.`+key, "raw", "-o", "-", prefs)
-		}
-		appID, rawAPI, appVer = pref("deviceId"), pref("apiGroupConfig"), pref("appVersionNew")
-	}
-
-	// Device identity: keep an existing one, else the app's registered id, else generate a
-	// fresh deviceId — the server registers a brand-new deviceId at login.
-	dev, err := jjvconf.LoadDevice()
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	created, err := ensureDevice()
+	if err != nil {
 		return err
 	}
-	if dev == nil {
-		if appID != "" {
-			dev, err = newDevice()
-		} else {
-			dev, err = selfGeneratedDevice()
-		}
-		if err != nil {
-			return err
-		}
-	}
-	if appID != "" {
-		dev["deviceId"] = appID
-	}
-	if v, err := strconv.Atoi(appVer); err == nil {
-		dev["appVer"] = v
-	} else if dev["appVer"] == nil {
-		dev["appVer"] = appVerOrDefault()
-	}
-	if err := jjvconf.SaveDevice(dev); err != nil {
-		return err
-	}
-
-	// API endpoints: from the app when present; otherwise keep an existing apiconfig.json.
-	if rawAPI != "" {
-		var api map[string]any
-		if json.Unmarshal([]byte(rawAPI), &api) == nil && api != nil {
-			api["deviceId"] = dev["deviceId"]
-			if err := jjvconf.WritePrivate(jjvconf.ApiConfFile, api); err != nil {
-				return err
-			}
-		}
-	}
-
-	if appID != "" {
-		fmt.Println("captured the device identity and API endpoints from the app.")
+	if created {
+		fmt.Println("generated a device identity; the server registers it on first login")
 	} else {
-		fmt.Println("generated a fresh device identity — the server registers it on first login.")
+		fmt.Println("keeping the existing device identity")
 	}
-	if _, err := os.Stat(jjvconf.ApiConfFile); err != nil {
-		fmt.Println("note: no API endpoints yet; run `jjv bundle import <file>` (or add apiconfig.json) before logging in.")
+	if err := ensureKeys(); err != nil {
+		return err
 	}
-	fmt.Println("now run `jjv login`")
+	fmt.Println("ready; now run `jjv login`")
 	return nil
 }
 
-// newDevice describes this Mac. The server keys on deviceId, so the fingerprint only has to
-// be stable, not real.
+// ensureDevice generates a device identity unless one exists, and reports whether it did.
+func ensureDevice() (bool, error) {
+	dev, err := jjvconf.LoadDevice()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("%s is not usable: %w", jjvconf.DeviceFile, err)
+	}
+	if id, _ := dev["deviceId"].(string); id != "" {
+		return false, nil
+	}
+	if dev, err = newDevice(); err != nil {
+		return false, err
+	}
+	return true, jjvconf.SaveDevice(dev)
+}
+
+// ensureKeys asks for the API keys when they are missing and someone is there to answer.
+func ensureKeys() error {
+	_, err := jjvconf.LoadCrypto()
+	if !errors.Is(err, jjvconf.ErrMissingKeys) || !term.IsTerminal(int(os.Stdin.Fd())) {
+		return err
+	}
+	fmt.Fprintln(os.Stderr, "The API keys are not set up yet. Paste them once (input is hidden).")
+	var k jjvconf.CryptoKeys
+	for _, f := range []struct {
+		name string
+		dst  *string
+	}{{"req_key", &k.ReqKey}, {"resp_key", &k.RespKey}, {"crypto_key_hdr", &k.CryptoKeyHdr}} {
+		v, err := readPasswordHidden(f.name + ": ")
+		if err != nil {
+			return err
+		}
+		*f.dst = strings.TrimSpace(v)
+	}
+	if !k.Valid() {
+		return errors.New("those keys don't look right: req_key and resp_key have 32 characters, " +
+			"and crypto_key_hdr can't be empty")
+	}
+	return jjvconf.WritePrivate(jjvconf.CryptoFile, k)
+}
+
+// newDevice makes a device identity. The server keys on the random deviceId, so the rest only
+// has to be plausible and stable. It must not include personal details such as the hostname.
 func newDevice() (jjvconf.Device, error) {
-	fp := make([]byte, 16)
-	if _, err := rand.Read(fp); err != nil {
+	random := make([]byte, 32)
+	if _, err := rand.Read(random); err != nil {
 		return nil, err
 	}
-	lang, region := "en", "US"
-	locale, _, _ := strings.Cut(output("defaults", "read", "-g", "AppleLocale"), "@")
-	if l, r, ok := strings.Cut(locale, "_"); ok {
-		lang, region = l, r
-	}
+	lang, region := parseLocale(systemLocale())
 	zone := "UTC"
 	if p, err := os.Readlink("/etc/localtime"); err == nil {
 		if _, z, ok := strings.Cut(p, "zoneinfo/"); ok {
@@ -107,128 +89,70 @@ func newDevice() (jjvconf.Device, error) {
 		}
 	}
 	_, offset := time.Now().Zone()
+	model, osName := describeSystem()
 	return jjvconf.Device{
 		"productId": 10001, "platform": jjvconf.PlatformTag, "channel": jjvconf.ChannelTag,
-		"lang": lang, "deviceModel": output("sysctl", "-n", "hw.model"),
-		"deviceOs": fmt.Sprintf("Version %s (Build %s)",
-			output("sw_vers", "-productVersion"), output("sw_vers", "-buildVersion")),
+		"appVer": jjvconf.DefaultAppVer, "lang": lang, "deviceId": hex.EncodeToString(random[:16]),
+		"deviceModel": model, "deviceOs": osName,
 		"deviceInfoV2": map[string]any{"countryCode": region, "languageCode": lang,
 			"timezone": fmt.Sprintf("UTC%+d", offset/3600), "timezoneCountry": zone},
-		"fingerprintRawDatas": map[string]any{"keychain": hex.EncodeToString(fp),
+		"fingerprintRawDatas": map[string]any{"keychain": hex.EncodeToString(random[16:]),
 			"googleID": "", "gsfID": "", "mediaID": "", "androidID": ""},
 		"routerUserGeo": map[string]any{}, "useOtherVpn": false,
 	}, nil
 }
 
-// defaultAppVer is the app version a self-generated identity reports. The server version-gates
-// (43004 when too old), so keep this near a current release; JJV_APP_VER overrides it.
-const defaultAppVer = 365
-
-// appVerOrDefault returns JJV_APP_VER when set and valid, else defaultAppVer.
-func appVerOrDefault() int {
-	if v := os.Getenv("JJV_APP_VER"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return n
+func systemLocale() string {
+	if runtime.GOOS == "darwin" {
+		if l := output("defaults", "read", "-g", "AppleLocale"); l != "" {
+			return l
 		}
 	}
-	return defaultAppVer
+	if l := os.Getenv("LC_ALL"); l != "" {
+		return l
+	}
+	return os.Getenv("LANG")
 }
 
-// selfGeneratedDevice builds a complete device identity from nothing: a random deviceId the
-// server accepts and registers at first login, plus best-effort, OS-agnostic system info. The
-// server keys devices on deviceId, so the descriptive fields only need to be plausible.
-func selfGeneratedDevice() (jjvconf.Device, error) {
-	idB := make([]byte, 16)
-	if _, err := rand.Read(idB); err != nil {
-		return nil, err
-	}
-	fpB := make([]byte, 16)
-	if _, err := rand.Read(fpB); err != nil {
-		return nil, err
-	}
-	lang, region := localeFromEnv()
-	offset, zone := timezoneInfo()
-	host, err := os.Hostname()
-	if err != nil || host == "" {
-		host = "jjv"
-	}
-	return jjvconf.Device{
-		"productId": 10001, "platform": jjvconf.PlatformTag, "channel": jjvconf.ChannelTag,
-		"appVer": appVerOrDefault(), "lang": lang, "deviceId": hex.EncodeToString(idB),
-		"deviceModel": host, "deviceOs": deviceOSString(),
-		"deviceInfoV2": map[string]any{"countryCode": region, "languageCode": lang,
-			"timezone": fmt.Sprintf("UTC%+d", offset), "timezoneCountry": zone},
-		"fingerprintRawDatas": map[string]any{"keychain": hex.EncodeToString(fpB),
-			"googleID": "", "gsfID": "", "mediaID": "", "androidID": ""},
-		"routerUserGeo": map[string]any{}, "useOtherVpn": false,
-	}, nil
-}
-
-// localeFromEnv derives a language/region pair from LC_ALL/LANG, defaulting to en/US.
-func localeFromEnv() (lang, region string) {
+// parseLocale splits a locale such as "de_DE.UTF-8" or "zh-Hans_CN" into language and region,
+// defaulting to en and US.
+func parseLocale(locale string) (lang, region string) {
 	lang, region = "en", "US"
-	loc := os.Getenv("LC_ALL")
-	if loc == "" {
-		loc = os.Getenv("LANG")
+	if i := strings.IndexAny(locale, ".@"); i >= 0 {
+		locale = locale[:i]
 	}
-	if i := strings.IndexAny(loc, ".@"); i >= 0 {
-		loc = loc[:i]
-	}
-	loc = strings.ReplaceAll(loc, "-", "_")
-	parts := strings.Split(loc, "_")
-	if len(parts[0]) == 2 && isAlpha(parts[0]) {
-		lang = strings.ToLower(parts[0])
-	}
-	if len(parts) > 1 && len(parts[1]) == 2 && isAlpha(parts[1]) {
-		region = strings.ToUpper(parts[1])
-	}
-	return
-}
-
-func isAlpha(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
-			return false
+	for i, part := range strings.FieldsFunc(locale, func(r rune) bool { return r == '_' || r == '-' }) {
+		if len(part) != 2 {
+			continue
+		}
+		if i == 0 {
+			lang = strings.ToLower(part)
+		} else {
+			region = strings.ToUpper(part)
 		}
 	}
-	return true
+	return lang, region
 }
 
-// timezoneInfo returns the local UTC offset (hours) and an IANA-style zone name, best-effort.
-func timezoneInfo() (int, string) {
-	zone := "UTC"
-	if p, err := os.Readlink("/etc/localtime"); err == nil {
-		if _, z, ok := strings.Cut(p, "zoneinfo/"); ok {
-			zone = z
-		}
-	}
-	_, off := time.Now().Zone()
-	return off / 3600, zone
-}
-
-// deviceOSString describes the operating system plausibly, per-platform, best-effort.
-func deviceOSString() string {
+func describeSystem() (model, osName string) {
+	model, osName = "PC", runtime.GOOS
 	switch runtime.GOOS {
 	case "darwin":
-		if v := output("sw_vers", "-productVersion"); v != "" {
-			return "Version " + v
+		model = "Mac"
+		if m := output("sysctl", "-n", "hw.model"); m != "" {
+			model = m
 		}
+		osName = fmt.Sprintf("Version %s (Build %s)",
+			output("sw_vers", "-productVersion"), output("sw_vers", "-buildVersion"))
 	case "linux":
-		if b, err := os.ReadFile("/etc/os-release"); err == nil {
-			for _, line := range strings.Split(string(b), "\n") {
-				if strings.HasPrefix(line, "PRETTY_NAME=") {
-					return strings.Trim(strings.TrimPrefix(line, "PRETTY_NAME="), `"`)
-				}
+		b, _ := os.ReadFile("/etc/os-release")
+		for _, line := range strings.Split(string(b), "\n") {
+			if v, ok := strings.CutPrefix(line, "PRETTY_NAME="); ok {
+				osName = strings.Trim(v, `"`)
 			}
 		}
-		if r := output("uname", "-r"); r != "" {
-			return "Linux " + r
-		}
 	}
-	return runtime.GOOS
+	return model, osName
 }
 
 func output(name string, args ...string) string {

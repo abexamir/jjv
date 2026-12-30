@@ -28,8 +28,10 @@ GOOS=windows go vet ./cmd/jjv && GOOS=linux go vet ./cmd/jjv
 
 ## Safety
 
-- Never print or commit secrets: API keys, session tokens, node configs, UUIDs, server IPs.
-  The repo is public.
+- Never print or commit secrets: API keys, session tokens, node configs, UUIDs, IPs of
+  VPN servers or your own machines. The repo is public.
+- The vendor's API endpoints, IPs included, are public and live in
+  `internal/jjvconf/endpoints.json`.
 - The API keys live only in `~/.config/jjv/crypto.json` or `JJV_REQ_KEY` / `JJV_RESP_KEY` /
   `JJV_CRYPTO_KEY_HDR`.
 
@@ -39,7 +41,8 @@ GOOS=windows go vet ./cmd/jjv && GOOS=linux go vet ./cmd/jjv
   different fixed keys. The server rejects stale timestamps.
 - `X-Nl-Content-Encoding: br` marks a brotli response. `X-Nl-Crypto-Key` is a constant tag.
   `X-Nl-Device` is `Encrypt("{}")`.
-- Every payload carries the device block from `device.json`. The server keys on `deviceId`.
+- Every payload carries the device block from `device.json`, which `jjv login` generates. Keep
+  personal details such as the hostname out of it. The server keys on `deviceId`.
 - `/api/v1.0/login` (xapi): `username`, `password` = lowercase md5 hex → `data.userConfig`.
 - `/api/v1.0/data` (xapi): `authorization` → fresh `userConfig`, `userGeo`, `appConfig` and live
   groups in `groups.normal.list`.
@@ -47,7 +50,7 @@ GOOS=windows go vet ./cmd/jjv && GOOS=linux go vet ./cmd/jjv
   `groupParam` = the group's `param`, `callID`, `fetchCount`, `clientConfig` → `data.nodes[]`
   with `coreType` and `coreConfig` (a JSON string).
 - Errors: `50001` malformed payload, `52004` bad `groupParam`, `500` stale `routerUserGeo`,
-  `51005` bad password, `43004` stale `appVer`.
+  `51005` bad password, `43004` stale `appVer` (raise `DefaultAppVer`).
 
 ## Data plane
 

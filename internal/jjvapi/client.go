@@ -54,6 +54,9 @@ func (r Response) ErrCode() string {
 // ErrMsg returns the business error message, if any.
 func (r Response) ErrMsg() string {
 	s, _ := r.Body["errorMessage"].(string)
+	if r.ErrCode() == "43004" {
+		s += "; the server wants a newer app version: update jjv, or set JJV_APP_VER"
+	}
 	return s
 }
 
@@ -69,7 +72,7 @@ func Call(cfg jjvconf.ApiConfig, keys jjvconf.CryptoKeys, req Request) (Response
 		}
 	}
 	if len(urls) == 0 {
-		return Response{}, fmt.Errorf("no API endpoints for group %q; import a setup with `jjv bundle import`", req.ApiGroup)
+		return Response{}, fmt.Errorf("no API endpoints for group %q", req.ApiGroup)
 	}
 	method := req.Method
 	if method == "" {

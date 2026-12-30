@@ -66,7 +66,7 @@ func md5hex(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// Group is one server group the account can connect to (from /data or the app cache).
+// Group is one server group the account can connect to (from /data).
 type Group struct {
 	Code        string
 	Name        string
@@ -149,8 +149,7 @@ type Refresh struct {
 }
 
 // RefreshAuth calls /data for a fresh authorization token + userGeo + live groups, and
-// updates the stored session. The live groups match the current appServiceId (the app's
-// cached flutter.groupInfos can be stale).
+// updates the stored session.
 func RefreshAuth(cfg jjvconf.ApiConfig, keys jjvconf.CryptoKeys) (Refresh, error) {
 	var out Refresh
 	sess, err := jjvconf.LoadSession()
